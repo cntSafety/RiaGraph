@@ -38,15 +38,16 @@ anything you still need to open with ladybug before writing to it with RiaGraph.
 
 | Language | Installation                                                           |
 | -------- |------------------------------------------------------------------------|
-RiaGraph is **not published to any public package registry yet**. Package names are
-reserved in the build system, but PyPI, npm, crates.io and Maven Central publication is
-deferred; see open item O3 in [the fork plan](docs/riagraph-fork-plan.md). Until then,
-build from source or take a binary from
+The Python package is on PyPI from v0.44.0 on: `pip install riagraph`, imported as
+`riag`. The other bindings are **not published to a public package registry yet**.
+Their names are reserved in the build system, but npm, crates.io and Maven Central
+publication is deferred; see open item O3 in [the fork plan](docs/riagraph-fork-plan.md).
+Until then, build from source or take a binary from
 [Releases](https://github.com/cntSafety/RiaGraph/releases/latest).
 
-| Language | Package name (not yet published) |
+| Language | Package name |
 | -------- | -------------------------------- |
-| Python   | `riagraph` (imported as `riag`)   |
+| Python   | [`riagraph`](https://pypi.org/project/riagraph/) on PyPI (imported as `riag`) |
 | Node.js  | `@riagraph/core`                  |
 | Wasm     | `@riagraph/wasm-core`             |
 | Rust     | `riag`                            |

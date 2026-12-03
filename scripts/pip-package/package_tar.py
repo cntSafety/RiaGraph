@@ -75,7 +75,11 @@ if __name__ == "__main__":
         for path in ["setup.py", "setup.cfg", "MANIFEST.in"]:
             shutil.copy2(path, os.path.join(tempdir, path))
         shutil.copy2("../../LICENSE", os.path.join(tempdir, "LICENSE"))
-        shutil.copy2("../../README.md", os.path.join(tempdir, "README.md"))
+        # README.md is the package's long description, i.e. the PyPI page, so
+        # it is the Python binding's README (install, example), not the engine's.
+        shutil.copy2(
+            "../../tools/python_api/README.md", os.path.join(tempdir, "README.md")
+        )
 
         shutil.copy2(
             "../../tools/python_api/pyproject.toml",

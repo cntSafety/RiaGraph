@@ -295,13 +295,13 @@ uint64_t FactorizedTable::getNumFlatTuples(ft_tuple_idx_t tupleIdx) const {
         if (!calculatedGroups.contains(groupID)) {
             calculatedGroups[groupID] = true;
             if (!column->isFlat()) {
-                // Tuple data is packed without alignment padding; use memcpy.
+                // An unflat column asks for no alignment, so it may be misaligned; use memcpy.
                 overflow_value_t overflowValue;
-                memcpy(&overflowValue, tupleBuffer, sizeof(overflow_value_t));
+                memcpy(&overflowValue, tupleBuffer + tableSchema.getColOffset(i),
+                    sizeof(overflow_value_t));
                 numFlatTuples *= overflowValue.numElements;
             }
         }
-        tupleBuffer += column->getNumBytes();
     }
     return numFlatTuples;
 }
@@ -784,7 +784,6 @@ void FactorizedTableIterator::updateInvalidEntriesInFlatTuplePositionsInDataChun
 }
 
 void FactorizedTableIterator::updateNumElementsInDataChunk() {
-    auto colOffsetInTupleBuffer = 0ul;
     for (auto i = 0u; i < factorizedTable.getTableSchema()->getNumColumns(); i++) {
         auto column = factorizedTable.getTableSchema()->getColumn(i);
         auto groupID = column->getGroupID();
@@ -793,7 +792,8 @@ void FactorizedTableIterator::updateNumElementsInDataChunk() {
         uint64_t numElementsInDataChunk = 1;
         if (!column->isFlat()) {
             overflow_value_t overflowValue;
-            memcpy(&overflowValue, currentTupleBuffer + colOffsetInTupleBuffer,
+            memcpy(&overflowValue,
+                currentTupleBuffer + factorizedTable.getTableSchema()->getColOffset(i),
                 sizeof(overflow_value_t));
             numElementsInDataChunk = overflowValue.numElements;
         }
@@ -802,7 +802,6 @@ void FactorizedTableIterator::updateNumElementsInDataChunk() {
         }
         flatTuplePositionsInDataChunk[groupID] =
             std::make_pair(0 /* nextIdxToReadInDataChunk */, numElementsInDataChunk);
-        colOffsetInTupleBuffer += column->getNumBytes();
     }
 }
 

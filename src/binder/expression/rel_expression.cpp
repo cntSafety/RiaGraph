@@ -41,6 +41,7 @@ std::shared_ptr<RelExpression> RelExpression::copy() const {
     result->namespaceWriteTarget = namespaceWriteTarget;
     result->namespaceMutable = namespaceMutable;
     result->namespaceDeleteScope = namespaceDeleteScope;
+    result->namespaceDeleteSource = namespaceDeleteSource;
     result->leftNode = leftNode;
     result->rightNode = rightNode;
     result->directionExpr = directionExpr;

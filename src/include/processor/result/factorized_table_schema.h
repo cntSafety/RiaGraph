@@ -16,8 +16,14 @@ typedef uint32_t ft_block_offset_t;
 
 class ColumnSchema {
 public:
-    ColumnSchema(bool isUnFlat, common::idx_t groupID, uint32_t numBytes)
-        : isUnFlat{isUnFlat}, groupID{groupID}, numBytes{numBytes}, mayContainNulls{false} {}
+    // Columns are packed back to back unless they ask for an alignment: their values are read and
+    // written with memcpy. A column whose values are used in place, through a typed pointer, has to
+    // ask for the alignment of that type.
+    ColumnSchema(bool isUnFlat, common::idx_t groupID, uint32_t numBytes, uint32_t alignment = 1)
+        : isUnFlat{isUnFlat}, groupID{groupID}, numBytes{numBytes}, alignment{alignment},
+          mayContainNulls{false} {
+        DASSERT(alignment > 0 && (alignment & (alignment - 1)) == 0);
+    }
     EXPLICIT_COPY_DEFAULT_MOVE(ColumnSchema);
 
     bool isFlat() const { return !isUnFlat; }
@@ -26,8 +32,11 @@ public:
 
     uint32_t getNumBytes() const { return numBytes; }
 
+    uint32_t getAlignment() const { return alignment; }
+
     bool operator==(const ColumnSchema& other) const {
-        return isUnFlat == other.isUnFlat && groupID == other.groupID && numBytes == other.numBytes;
+        return isUnFlat == other.isUnFlat && groupID == other.groupID &&
+               numBytes == other.numBytes && alignment == other.alignment;
     }
     bool operator!=(const ColumnSchema& other) const { return !(*this == other); }
 
@@ -47,6 +56,8 @@ private:
     common::idx_t groupID;
     // Num bytes of the column.
     uint32_t numBytes;
+    // The alignment the column's offset in a tuple must have; a power of two.
+    uint32_t alignment;
     // Whether column may contain nulls.
     // If this field is true, the column can still be all non-null.
     bool mayContainNulls;
@@ -90,6 +101,8 @@ private:
     uint32_t numBytesForDataPerTuple = 0;
     uint32_t numBytesForNullMapPerTuple = 0;
     uint32_t numBytesPerTuple = 0;
+    // The largest alignment any column asks for; numBytesPerTuple is a multiple of it.
+    uint32_t tupleAlignment = 1;
     std::vector<ft_col_offset_t> colOffsets;
 };
 

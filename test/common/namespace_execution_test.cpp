@@ -765,13 +765,35 @@ TEST_F(NamespaceExecutionTest, RenameKeepsIdentityMembersPoliciesAndLocalKeys) {
     EXPECT_EQ(scalar("MATCH (n:L) RETURN count(*)"), "2");
 }
 
+// DROP NAMESPACE reports the same reason whatever order the catalog entries iterate in: the table
+// policy before the graph elements, and the elements alone where no policy names the namespace
+// (RiaGraphDev#227). Each namespace below has one policy and one membership entry naming it, so
+// the old first-hit check reported the policy only where the policy happened to hash first.
+TEST_F(NamespaceExecutionTest, DropNamespaceBlockingReasonIsOrderIndependent) {
+    for (auto i = 0; i < 8; ++i) {
+        const auto suffix = std::to_string(i);
+        run("CREATE NAMESPACE ns" + suffix);
+        run("CREATE NODE TABLE T" + suffix + " IN ns" + suffix + " (id INT64 PRIMARY KEY)");
+        run("CREATE (:T" + suffix + " {id:1} IN ns" + suffix + ")");
+    }
+    for (auto i = 0; i < 8; ++i) {
+        fails("DROP NAMESPACE ns" + std::to_string(i), "is referenced by a table policy");
+    }
+    // P has an unrestricted policy: only its elements keep red alive.
+    run("CREATE (:P {id:1} IN red)");
+    fails("DROP NAMESPACE red", "still contains graph elements");
+    run("MATCH (n:P) DELETE n");
+    run("DROP NAMESPACE red");
+}
+
 TEST_F(NamespaceExecutionTest, RenameErrors) {
     fails("ALTER NAMESPACE missing RENAME TO other", "Namespace missing does not exist.");
     fails("ALTER NAMESPACE red RENAME TO blue", "Namespace blue already exists.");
-    // As ALTER TABLE ... RENAME TO, the current name is taken, in any casing.
+    // The current name is taken. Names are case-sensitive (#324), so another casing is free.
     fails("ALTER NAMESPACE red RENAME TO red", "Namespace red already exists.");
-    fails("ALTER NAMESPACE red RENAME TO RED", "Namespace RED already exists.");
-    for (const auto* global : {"GLOBAL", "global", "Global", "`GLOBAL`", "`global`"}) {
+    fails("ALTER NAMESPACE RED RENAME TO other", "Namespace RED does not exist.");
+    // Only the keyword GLOBAL, in any casing, is the implicit namespace; quoted it is a name.
+    for (const auto* global : {"GLOBAL", "global", "Global"}) {
         fails(std::string("ALTER NAMESPACE ") + global + " RENAME TO other",
             "GLOBAL is the implicit namespace and cannot be used as a named namespace.");
         fails(std::string("ALTER NAMESPACE red RENAME TO ") + global,
@@ -782,11 +804,13 @@ TEST_F(NamespaceExecutionTest, RenameErrors) {
     fails("ALTER NAMESPACE red RENAME TO other, more", "Parser exception");
     EXPECT_EQ(scalar("CALL show_namespaces() WHERE name = 'red' RETURN count(*)"), "1");
     EXPECT_EQ(scalar("CALL show_namespaces() RETURN count(*)"), "3");
-    // Identifiers follow the catalog rules: quoting keeps spaces and case as written.
+    fails("ALTER NAMESPACE `GLOBAL` RENAME TO other", "Namespace GLOBAL does not exist.");
+    // Quoting keeps spaces and case as written; the name then matches only that spelling.
     run("ALTER NAMESPACE red RENAME TO `Team Red`");
     run("CREATE (:P {id:1} IN `Team Red`)");
     EXPECT_EQ(scalar("MATCH (n:P) RETURN namespace(n)"), "Team Red");
-    EXPECT_EQ(scalar("MATCH (n:P IN `team red`) RETURN count(*)"), "1");
+    EXPECT_EQ(scalar("MATCH (n:P IN `Team Red`) RETURN count(*)"), "1");
+    fails("MATCH (n:P IN `team red`) RETURN count(*)", "Namespace team red does not exist.");
     run("BEGIN TRANSACTION READ ONLY");
     fails("ALTER NAMESPACE `Team Red` RENAME TO red");
     connection->query("ROLLBACK");
@@ -1030,10 +1054,15 @@ TEST_F(NamespaceMultiWriteTest, StaleNamespaceDdlSnapshotCannotDropCommittedMemb
 class NamespacePersistenceTest : public NamespaceExecutionTest {
 protected:
     void SetUp() override {
+        // The directory is named after the test, not the clock: where death tests re-execute the
+        // binary (always on Windows), the child runs SetUp() again and must reach the directory
+        // the parent reopens after EXPECT_EXIT (RiaGraphDev#227). The child's cleanup only
+        // removes what the parent's SetUp() created and has closed again by then.
+        const auto* testInfo = ::testing::UnitTest::GetInstance()->current_test_info();
         directory =
             std::filesystem::temp_directory_path() /
-            ("riag_namespace_" +
-                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+            (std::string("riag_namespace_") + testInfo->test_suite_name() + "." + testInfo->name());
+        std::filesystem::remove_all(directory);
         std::filesystem::create_directories(directory);
         open();
     }
@@ -1573,4 +1602,966 @@ TEST_F(NamespaceExecutionTest, ReadsRebindWhileAnotherConnectionAltersTheTable) 
     EXPECT_TRUE(failure.empty()) << failure;
 }
 #endif
+
+// namespace(x) = $p and namespace(x) IN $list (#198) are planned like an inline selector: the
+// node scan reads only the namespaces the parameter names, and the filter compares numeric IDs.
+// The names arrive with each execution, so one prepared plan must serve every value.
+class NamespaceParameterPredicateTest : public NamespaceExecutionTest {
+protected:
+    void SetUp() override {
+        NamespaceExecutionTest::SetUp();
+        run("CREATE NAMESPACE `Mixed Case`");
+        run("CREATE (:P {id:0, name:'g'}), (:P {id:1, name:'r1'} IN red), "
+            "(:P {id:2, name:'r2'} IN red), (:P {id:3, name:'b'} IN blue), "
+            "(:P {id:4, name:'m'} IN `Mixed Case`)");
+        run("MATCH (a:P {id:1}), (b:P {id:3}) CREATE (a)-[:R IN blue]->(b)");
+        run("MATCH (a:P {id:2}), (b:P {id:0}) CREATE (a)-[:R IN red]->(b)");
+        run("MATCH (a:P {id:0}), (b:P {id:1}) CREATE (a)-[:R]->(b)");
+    }
+    static std::unique_ptr<riag::common::Value> names(std::vector<const char*> values) {
+        std::vector<std::unique_ptr<riag::common::Value>> children;
+        for (const auto* value : values) {
+            children.push_back(
+                value ? std::make_unique<riag::common::Value>(std::string(value)) :
+                        std::make_unique<riag::common::Value>(riag::common::Value::createNullValue(
+                            riag::common::LogicalType::STRING())));
+        }
+        return std::make_unique<riag::common::Value>(
+            riag::common::LogicalType::LIST(riag::common::LogicalType::STRING()),
+            std::move(children));
+    }
+    static std::unique_ptr<riag::common::Value> name(const char* value) {
+        return value ? std::make_unique<riag::common::Value>(std::string(value)) :
+                       std::make_unique<riag::common::Value>(riag::common::Value::createNullValue(
+                           riag::common::LogicalType::STRING()));
+    }
+    // All rows, columns joined by '|', rows by ',' in result order.
+    std::string rows(PreparedStatement* statement, std::unique_ptr<riag::common::Value> value) {
+        std::unordered_map<std::string, std::unique_ptr<riag::common::Value>> parameters;
+        parameters.emplace("p", std::move(value));
+        auto result = connection->executeWithParams(statement, std::move(parameters));
+        if (!result->isSuccess()) {
+            ADD_FAILURE() << result->getErrorMessage();
+            return "<error>";
+        }
+        std::string text;
+        while (result->hasNext()) {
+            auto row = result->getNext();
+            text += text.empty() ? "" : ",";
+            for (auto i = 0u; i < row->len(); ++i) {
+                text += (i ? "|" : "") + row->getValue(i)->toString();
+            }
+        }
+        return text;
+    }
+    std::unique_ptr<PreparedStatement> prepare(const std::string& query) {
+        auto statement = connection->prepare(query);
+        EXPECT_TRUE(statement->isSuccess()) << query << "\n" << statement->getErrorMessage();
+        return statement;
+    }
+    // A recursive pattern's WHERE does not bind a parameter of unknown type, before #198 as
+    // after, so these statements are prepared with a first value.
+    std::unique_ptr<PreparedStatement> prepare(const std::string& query,
+        std::unique_ptr<riag::common::Value> first) {
+        std::unordered_map<std::string, std::unique_ptr<riag::common::Value>> parameters;
+        parameters.emplace("p", std::move(first));
+        auto statement = connection->prepareWithParams(query, std::move(parameters));
+        EXPECT_TRUE(statement->isSuccess()) << query << "\n" << statement->getErrorMessage();
+        return statement;
+    }
+};
+
+TEST_F(NamespaceParameterPredicateTest, OnePlanServesEveryName) {
+    auto statement = prepare("MATCH (n:P) WHERE namespace(n) = $p RETURN n.name ORDER BY n.name");
+    EXPECT_EQ(rows(statement.get(), name("red")), "r1,r2");
+    EXPECT_EQ(rows(statement.get(), name("blue")), "b");
+    EXPECT_EQ(rows(statement.get(), name("Mixed Case")), "m");
+    // Namespace names are compared exactly, as the string comparison compares them; an unknown
+    // name selects nothing here, where a selector would report it.
+    EXPECT_EQ(rows(statement.get(), name("RED")), "");
+    EXPECT_EQ(rows(statement.get(), name("mixed case")), "");
+    // Global elements have no namespace name: namespace(n) is NULL and never equal.
+    EXPECT_EQ(rows(statement.get(), name("GLOBAL")), "");
+    EXPECT_EQ(rows(statement.get(), name("nope")), "");
+    EXPECT_EQ(rows(statement.get(), name("")), "");
+    EXPECT_EQ(rows(statement.get(), name(nullptr)), "");
+    EXPECT_EQ(rows(statement.get(), name("red")), "r1,r2");
+    auto reversed = prepare("MATCH (n:P) WHERE $p = namespace(n) RETURN n.name ORDER BY n.name");
+    EXPECT_EQ(rows(reversed.get(), name("blue")), "b");
+    EXPECT_EQ(rows(reversed.get(), name("red")), "r1,r2");
+}
+
+TEST_F(NamespaceParameterPredicateTest, ListsWithDuplicatesNullsAndUnknownNames) {
+    auto statement = prepare("MATCH (n:P) WHERE namespace(n) IN $p RETURN n.name ORDER BY n.name");
+    EXPECT_EQ(rows(statement.get(), names({"red", "blue"})), "b,r1,r2");
+    EXPECT_EQ(rows(statement.get(), names({"red", "red"})), "r1,r2");
+    EXPECT_EQ(rows(statement.get(), names({"nope", "blue", nullptr})), "b");
+    EXPECT_EQ(rows(statement.get(), names({})), "");
+    EXPECT_EQ(rows(statement.get(), names({nullptr})), "");
+    EXPECT_EQ(rows(statement.get(),
+                  std::make_unique<riag::common::Value>(riag::common::Value::createNullValue(
+                      riag::common::LogicalType::LIST(riag::common::LogicalType::STRING())))),
+        "");
+    EXPECT_EQ(rows(statement.get(), names({"Mixed Case", "RED"})), "m");
+}
+
+TEST_F(NamespaceParameterPredicateTest, ScanPrunesByTheParameterAndKeepsTheFilter) {
+    auto explain = prepare("EXPLAIN MATCH (n:P) WHERE namespace(n) = $p RETURN count(*)");
+    const auto plan = rows(explain.get(), name("red"));
+    EXPECT_NE(plan.find("namespace names: $p"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("NAMESPACE_MATCH(n._ID)"), std::string::npos) << plan;
+    // OR does not restrict the scan: global row 0 qualifies through the other disjunct.
+    auto disjunction = prepare("EXPLAIN MATCH (n:P) WHERE namespace(n) = $p OR n.id = 0 RETURN "
+                               "count(*)");
+    EXPECT_EQ(rows(disjunction.get(), name("red")).find("namespace names"), std::string::npos);
+    auto either = prepare("MATCH (n:P) WHERE namespace(n) = $p OR n.id = 0 RETURN n.name ORDER BY "
+                          "n.name");
+    EXPECT_EQ(rows(either.get(), name("red")), "g,r1,r2");
+    EXPECT_EQ(rows(either.get(), name("nope")), "g");
+    // An inline selector and the parameter intersect.
+    auto both = prepare("MATCH (n:P IN red, `Mixed Case`) WHERE namespace(n) IN $p AND n.id > 1 "
+                        "RETURN n.name ORDER BY n.name");
+    EXPECT_EQ(rows(both.get(), names({"red", "blue", "Mixed Case"})), "m,r2");
+    EXPECT_EQ(rows(both.get(), names({"blue"})), "");
+    // A projected namespace() without its element in scope keeps the plain comparison.
+    auto projected = prepare("MATCH (n:P) WITH namespace(n) AS ns WHERE ns = $p RETURN count(*)");
+    EXPECT_EQ(rows(projected.get(), name("red")), "2");
+    // Outside a filter, NULL stays NULL.
+    auto value = prepare("MATCH (n:P) RETURN n.id, namespace(n) = $p ORDER BY n.id");
+    EXPECT_EQ(rows(value.get(), name("red")), "0|,1|True,2|True,3|False,4|False");
+}
+
+TEST_F(NamespaceParameterPredicateTest, RelationshipsAndVariableLengthPaths) {
+    auto edges =
+        prepare("MATCH (a:P)-[r:R]->(b:P) WHERE namespace(r) = $p RETURN a.id, b.id ORDER BY a.id");
+    EXPECT_EQ(rows(edges.get(), name("blue")), "1|3");
+    EXPECT_EQ(rows(edges.get(), name("red")), "2|0");
+    EXPECT_EQ(rows(edges.get(), name(nullptr)), "");
+    auto endpoints = prepare("MATCH (a:P)<-[r:R]-(b:P) WHERE namespace(b) IN $p RETURN a.id, b.id "
+                             "ORDER BY b.id");
+    EXPECT_EQ(rows(endpoints.get(), names({"red"})), "3|1,0|2");
+    auto paths = prepare("MATCH (a:P)-[r:R*1..3 (e, m | WHERE namespace(e) IN $p)]->(b:P) RETURN "
+                         "a.id, b.id ORDER BY a.id, b.id",
+        names({"blue"}));
+    EXPECT_EQ(rows(paths.get(), names({"red", "blue"})), "1|3,2|0");
+    EXPECT_EQ(rows(paths.get(), names({"red"})), "2|0");
+    auto viaNodes = prepare("MATCH (a:P)-[r:R*1..3 (e, m | WHERE namespace(m) = $p)]->(b:P) "
+                            "RETURN a.id, b.id ORDER BY a.id, b.id",
+        name("blue"));
+    // The predicate restricts the intermediate nodes: 0->1->3 passes red node 1, 2->0->1 fails.
+    EXPECT_EQ(rows(viaNodes.get(), name("red")), "0|1,0|3,1|3,2|0");
+}
+
+TEST_F(NamespaceParameterPredicateTest, NamesResolveInTheExecutingTransaction) {
+    auto statement = prepare("MATCH (n:P) WHERE namespace(n) IN $p RETURN n.name ORDER BY n.name");
+    run("BEGIN TRANSACTION");
+    run("CREATE NAMESPACE tx");
+    run("CREATE (:P {id:5, name:'t'} IN tx)");
+    run("MATCH (n:P {id:1}) SET n IN tx");
+    EXPECT_EQ(rows(statement.get(), names({"tx", "red"})), "r1,r2,t");
+    EXPECT_EQ(rows(statement.get(), names({"tx"})), "r1,t");
+    run("ROLLBACK");
+    EXPECT_EQ(rows(statement.get(), names({"tx", "red"})), "r1,r2");
+}
+
+TEST_F(NamespaceParameterPredicateTest, OptimizerOffGivesTheSameRows) {
+    const std::vector<std::string> queries{
+        "MATCH (n:P) WHERE namespace(n) IN $p RETURN n.id ORDER BY n.id",
+        "MATCH (n) WHERE namespace(n) IN $p AND n.id < 4 RETURN n.id ORDER BY n.id",
+        "MATCH (a:P)-[r:R]-(b:P) WHERE namespace(a) IN $p AND namespace(r) IN $p RETURN a.id, "
+        "b.id ORDER BY a.id, b.id",
+        "MATCH (n:P) WHERE NOT namespace(n) IN $p RETURN n.id ORDER BY n.id",
+    };
+    const std::vector<std::vector<const char*>> values{{"red"}, {"blue", "red"}, {}, {nullptr},
+        {"RED", "Mixed Case"}};
+    for (const auto& query : queries) {
+        auto pruned = prepare(query);
+        std::vector<std::string> expected;
+        run("CALL enable_plan_optimizer=false");
+        auto plain = prepare(query);
+        for (const auto& value : values) {
+            expected.push_back(rows(plain.get(), names(value)));
+        }
+        run("CALL enable_plan_optimizer=true");
+        for (auto i = 0u; i < values.size(); ++i) {
+            EXPECT_EQ(rows(pruned.get(), names(values[i])), expected[i]) << query << " #" << i;
+        }
+    }
+}
+
+// A parameter is accepted wherever a namespace identifier or list is (#197): read selectors
+// `IN $p` inline and after the pattern, write targets, `SET x IN $p`, CREATE/DROP NAMESPACE $p.
+// Its names are identifiers, validated as written ones are at bind time but when the value
+// arrives, so an unknown name is an error; read selectors resolve per execution, so one plan
+// serves every value.
+class NamespaceParameterSelectorTest : public NamespaceParameterPredicateTest {
+protected:
+    using Parameters = std::unordered_map<std::string, std::unique_ptr<riag::common::Value>>;
+    static Parameters with(std::unique_ptr<riag::common::Value> p, int64_t id = -1) {
+        Parameters parameters;
+        parameters.emplace("p", std::move(p));
+        if (id >= 0) {
+            parameters.emplace("id", std::make_unique<riag::common::Value>(id));
+        }
+        return parameters;
+    }
+    // The error message of an execution that must fail.
+    std::string error(PreparedStatement* statement, Parameters parameters) {
+        auto result = connection->executeWithParams(statement, std::move(parameters));
+        EXPECT_FALSE(result->isSuccess()) << statement->getErrorMessage();
+        return result->isSuccess() ? "<success>" : result->getErrorMessage();
+    }
+    std::string error(PreparedStatement* statement, std::unique_ptr<riag::common::Value> value) {
+        return error(statement, with(std::move(value)));
+    }
+    void ok(PreparedStatement* statement, Parameters parameters) {
+        auto result = connection->executeWithParams(statement, std::move(parameters));
+        EXPECT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    }
+    std::string membership(int64_t id) {
+        return scalar("MATCH (n:P {id:" + std::to_string(id) + "}) RETURN namespace(n)");
+    }
+    static std::unique_ptr<riag::common::Value> number(int64_t value) {
+        return std::make_unique<riag::common::Value>(value);
+    }
+    static std::string join(QueryResult& result) {
+        std::string text;
+        while (result.hasNext()) {
+            auto row = result.getNext();
+            text += text.empty() ? "" : ",";
+            for (auto i = 0u; i < row->len(); ++i) {
+                text += (i ? "|" : "") + row->getValue(i)->toString();
+            }
+        }
+        return text;
+    }
+    // All rows of a query without parameters, formatted as rows() formats them.
+    std::string table(const std::string& query) {
+        auto result = connection->query(query);
+        EXPECT_TRUE(result->isSuccess()) << query << "\n" << result->getErrorMessage();
+        return result->isSuccess() ? join(*result) : "<error>";
+    }
+    std::string table(PreparedStatement* statement, Parameters parameters) {
+        auto result = connection->executeWithParams(statement, std::move(parameters));
+        EXPECT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        return result->isSuccess() ? join(*result) : "<error>";
+    }
+};
+
+TEST_F(NamespaceParameterSelectorTest, InlineReadSelectorServesEveryValue) {
+    // Prepared without a value: the first execution binds with it.
+    auto statement = prepare("MATCH (n:P IN $p) RETURN n.name ORDER BY n.name");
+    EXPECT_EQ(rows(statement.get(), name("red")), "r1,r2");
+    EXPECT_EQ(rows(statement.get(), name("blue")), "b");
+    // Names match exactly, as a written selector matches them (#324); an unknown one is an error.
+    fails("MATCH (n:P IN RED) RETURN count(*)", "Namespace RED does not exist.");
+    EXPECT_EQ(rows(statement.get(), name("Mixed Case")), "m");
+    EXPECT_NE(error(statement.get(), name("RED")).find("Namespace RED does not exist."),
+        std::string::npos);
+    EXPECT_NE(error(statement.get(), name("mixed case")).find("does not exist"), std::string::npos);
+    // A value has no keyword form: the exact text GLOBAL is the global namespace, any other
+    // casing a name.
+    EXPECT_EQ(rows(statement.get(), name("GLOBAL")), "g");
+    EXPECT_NE(error(statement.get(), name("global")).find("Namespace global does not exist."),
+        std::string::npos);
+    // A list where a list is allowed; duplicates collapse.
+    EXPECT_EQ(rows(statement.get(), names({"red", "GLOBAL", "red"})), "g,r1,r2");
+    EXPECT_EQ(rows(statement.get(), names({"Mixed Case", "blue"})), "b,m");
+    EXPECT_EQ(rows(statement.get(), name("red")), "r1,r2");
+}
+
+TEST_F(NamespaceParameterSelectorTest, InvalidValuesAreErrorsWhateverTheData) {
+    auto statement = prepare("MATCH (n:P IN $p) RETURN n.name ORDER BY n.name");
+    EXPECT_NE(error(statement.get(), name("nope")).find("Namespace nope does not exist."),
+        std::string::npos);
+    EXPECT_NE(error(statement.get(), names({"red", "nope"})).find("Namespace nope does not exist."),
+        std::string::npos);
+    EXPECT_NE(error(statement.get(), name(nullptr)).find("is NULL. Use 'GLOBAL'"),
+        std::string::npos);
+    EXPECT_NE(error(statement.get(), names({"red", nullptr})).find("is NULL"), std::string::npos);
+    EXPECT_NE(error(statement.get(), names({})).find("must not be empty"), std::string::npos);
+    EXPECT_NE(error(statement.get(), name("")).find("empty namespace name"), std::string::npos);
+    EXPECT_NE(error(statement.get(), number(1)).find("must be a STRING or STRING[], not INT64"),
+        std::string::npos);
+    EXPECT_EQ(rows(statement.get(), name("red")), "r1,r2");
+    // No row reaches the predicate, and the name is still checked, as a written name is.
+    auto none = prepare("MATCH (a:P)-[r:R IN $p]->(b:P) WHERE a.id = 99 RETURN count(*)");
+    EXPECT_NE(error(none.get(), name("nope")).find("does not exist"), std::string::npos);
+    run("CREATE NODE TABLE Empty(id INT64 PRIMARY KEY)");
+    auto empty = prepare("MATCH (e:Empty) IN $p RETURN count(*)");
+    EXPECT_NE(error(empty.get(), names({"nope"})).find("does not exist"), std::string::npos);
+    EXPECT_EQ(rows(empty.get(), names({"red"})), "0");
+}
+
+TEST_F(NamespaceParameterSelectorTest, OuterSelectorReplacesTheSessionSelection) {
+    auto statement = prepare("MATCH (a:P)-[r:R]->(b:P) IN $p RETURN a.id, b.id ORDER BY a.id");
+    EXPECT_EQ(rows(statement.get(), names({"red", "blue"})), "1|3");
+    EXPECT_EQ(rows(statement.get(), names({"red", "blue", "GLOBAL"})), "0|1,1|3,2|0");
+    EXPECT_EQ(rows(statement.get(), name("red")), "");
+    // Each value gives what the written selector gives.
+    const std::vector<std::pair<std::string, std::vector<const char*>>> written{
+        {"red, blue", {"red", "blue"}}, {"GLOBAL, red", {"GLOBAL", "red"}},
+        {"GLOBAL, `Mixed Case`, blue", {"GLOBAL", "Mixed Case", "blue"}}};
+    for (const auto& [text, list] : written) {
+        EXPECT_EQ(rows(statement.get(), names(list)),
+            table("MATCH (a:P)-[r:R]->(b:P) IN " + text + " RETURN a.id, b.id ORDER BY a.id"))
+            << text;
+    }
+    // Inline selectors intersect the parameter base.
+    auto inlined = prepare("MATCH (n:P IN red, blue) IN $p RETURN n.name ORDER BY n.name");
+    EXPECT_EQ(rows(inlined.get(), names({"blue", "GLOBAL"})), "b");
+    EXPECT_EQ(rows(inlined.get(), names({"GLOBAL"})), "");
+    auto both = prepare("MATCH (n:P IN $p) IN red, `Mixed Case` RETURN n.name ORDER BY n.name");
+    EXPECT_EQ(rows(both.get(), names({"red", "blue"})), "r1,r2");
+    run("USE NAMESPACE blue");
+    // An inline selector narrows the session selection; an outer one replaces it.
+    auto narrow = prepare("MATCH (n:P IN $p) RETURN count(*)");
+    EXPECT_EQ(rows(narrow.get(), name("red")), "0");
+    auto replace = prepare("MATCH (n:P) IN $p RETURN count(*)");
+    EXPECT_EQ(rows(replace.get(), name("red")), "2");
+    run("USE NAMESPACE ALL NAMESPACES");
+}
+
+TEST_F(NamespaceParameterSelectorTest, ScansArePrunedAsForWrittenNames) {
+    auto inlined = prepare("EXPLAIN MATCH (n:P IN $p) RETURN count(*)");
+    auto plan = rows(inlined.get(), name("red"));
+    EXPECT_NE(plan.find("namespace names: $p"), std::string::npos) << plan;
+    EXPECT_NE(plan.find("NAMESPACE_MATCH(n._ID)"), std::string::npos) << plan;
+    auto outer = prepare("EXPLAIN MATCH (n:P) IN $p RETURN count(*)");
+    plan = rows(outer.get(), names({"red"}));
+    EXPECT_NE(plan.find("namespace names: $p"), std::string::npos) << plan;
+    // The optimizer only prunes: without it the rows are the same.
+    const std::vector<std::string> queries{
+        "MATCH (n:P IN $p) RETURN n.id ORDER BY n.id",
+        "MATCH (n) IN $p RETURN n.id ORDER BY n.id",
+        "MATCH (a:P)-[r:R IN $p]-(b:P) RETURN a.id, b.id ORDER BY a.id, b.id",
+        "MATCH (a:P)-[r:R]->(b:P) IN $p RETURN a.id, b.id ORDER BY a.id, b.id",
+        "OPTIONAL MATCH (n:P IN $p) WHERE n.id > 1 RETURN n.id ORDER BY n.id",
+        "MATCH (a:P) WHERE EXISTS { MATCH (a)-[:R]->(:P IN $p) } RETURN a.id ORDER BY a.id",
+    };
+    const std::vector<std::vector<const char*>> values{{"red"}, {"blue", "red"}, {"GLOBAL"},
+        {"red", "Mixed Case"}};
+    for (const auto& query : queries) {
+        auto pruned = prepare(query);
+        std::vector<std::string> expected;
+        run("CALL enable_plan_optimizer=false");
+        auto plain = prepare(query);
+        for (const auto& value : values) {
+            expected.push_back(rows(plain.get(), names(value)));
+        }
+        run("CALL enable_plan_optimizer=true");
+        for (auto i = 0u; i < values.size(); ++i) {
+            EXPECT_EQ(rows(pruned.get(), names(values[i])), expected[i]) << query << " #" << i;
+        }
+    }
+}
+
+TEST_F(NamespaceParameterSelectorTest, VariableLengthPaths) {
+    // Unlike a WHERE parameter in a recursive pattern, a selector parameter prepares without
+    // a value.
+    auto edges =
+        prepare("MATCH (a:P)-[r:R*1..3 IN $p]->(b:P) RETURN a.id, b.id ORDER BY a.id, b.id");
+    EXPECT_EQ(rows(edges.get(), name("blue")), "1|3");
+    EXPECT_EQ(rows(edges.get(), names({"GLOBAL", "blue"})), "0|1,0|3,1|3");
+    EXPECT_EQ(rows(edges.get(), name("red")), "2|0");
+    // An outer base also restricts the intermediate nodes: 2->0->1 passes the global node 0.
+    auto outer =
+        prepare("MATCH (a:P)-[r:R*1..3]->(b:P) IN $p RETURN a.id, b.id ORDER BY a.id, b.id");
+    EXPECT_EQ(rows(outer.get(), names({"red", "blue"})), "1|3");
+    EXPECT_EQ(rows(outer.get(), names({"red", "blue", "GLOBAL"})),
+        table("MATCH (a:P)-[r:R*1..3]->(b:P) RETURN a.id, b.id ORDER BY a.id, b.id"));
+}
+
+TEST_F(NamespaceParameterSelectorTest, NamesResolveInTheExecutingTransaction) {
+    auto statement = prepare("MATCH (n:P IN $p) RETURN n.name ORDER BY n.name");
+    EXPECT_NE(error(statement.get(), name("tx")).find("does not exist"), std::string::npos);
+    run("BEGIN TRANSACTION");
+    run("CREATE NAMESPACE tx");
+    run("CREATE (:P {id:5, name:'t'} IN tx)");
+    EXPECT_EQ(rows(statement.get(), names({"tx", "red"})), "r1,r2,t");
+    run("ROLLBACK");
+    EXPECT_NE(error(statement.get(), name("tx")).find("does not exist"), std::string::npos);
+    // A dropped name is an error on the next execution, as for a statement naming it.
+    run("CREATE NAMESPACE gone");
+    EXPECT_EQ(rows(statement.get(), name("gone")), "");
+    run("DROP NAMESPACE gone");
+    EXPECT_NE(error(statement.get(), name("gone")).find("does not exist"), std::string::npos);
+}
+
+TEST_F(NamespaceParameterSelectorTest, WriteTargets) {
+    auto create = prepare("CREATE (:P {id: $id, name: 'w'} IN $p)");
+    ok(create.get(), with(name("red"), 10));
+    ok(create.get(), with(name("GLOBAL"), 11));
+    ok(create.get(), with(name("blue"), 12));
+    EXPECT_EQ(membership(10), "red");
+    EXPECT_EQ(membership(11), "");
+    EXPECT_EQ(membership(12), "blue");
+    // Names match exactly (#324), and only the exact text GLOBAL is the implicit namespace.
+    EXPECT_NE(error(create.get(), with(name("BLUE"), 14)).find("Namespace BLUE does not exist."),
+        std::string::npos);
+    EXPECT_NE(error(create.get(), with(name("global"), 14)).find("Namespace global does not"),
+        std::string::npos);
+    auto outer = prepare("CREATE (:P {id: $id, name: 'o'}) IN $p");
+    ok(outer.get(), with(name("blue"), 13));
+    EXPECT_EQ(membership(13), "blue");
+    // A write target names one namespace: a list is rejected even with one element.
+    EXPECT_NE(error(create.get(), with(names({"red"}), 14)).find("must be a STRING, not"),
+        std::string::npos);
+    EXPECT_NE(error(create.get(), with(name("nope"), 14)).find("Namespace nope does not exist."),
+        std::string::npos);
+    EXPECT_NE(error(create.get(), with(name(nullptr), 14)).find("is NULL"), std::string::npos);
+    EXPECT_EQ(scalar("MATCH (n:P {id:14}) RETURN count(*)"), "0");
+    // Table policies apply to the value as to a written target.
+    run("CREATE NODE TABLE Q IN red (id INT64 PRIMARY KEY)");
+    auto policy = prepare("CREATE (:Q {id: $id} IN $p)");
+    EXPECT_NE(error(policy.get(), with(name("blue"), 1)).find("not allowed for table Q"),
+        std::string::npos);
+    ok(policy.get(), with(name("red"), 1));
+    // A bound element's selector asserts its membership.
+    auto assertion = prepare("MATCH (a:P {id: $id}) CREATE (a IN $p)-[:R]->(:P {id: 30})");
+    EXPECT_NE(error(assertion.get(), with(name("blue"), 1)).find("asserted namespace"),
+        std::string::npos);
+    ok(assertion.get(), with(name("red"), 1));
+}
+
+TEST_F(NamespaceParameterSelectorTest, MergeTargets) {
+    auto merge = prepare(
+        "MERGE (n:P {id: $id} IN $p) ON CREATE SET n.name = 'new' RETURN n.name, namespace(n)");
+    auto result = [&](const char* target, int64_t id) {
+        return table(merge.get(), with(name(target), id));
+    };
+    EXPECT_EQ(result("red", 1), "r1|red");
+    EXPECT_EQ(result("blue", 20), "new|blue");
+    EXPECT_EQ(result("blue", 20), "new|blue");
+    EXPECT_EQ(membership(20), "blue");
+    // The global key 1 exists in red: MERGE does not adopt it into another target.
+    EXPECT_FALSE(connection->executeWithParams(merge.get(), with(name("blue"), 1))->isSuccess());
+    EXPECT_EQ(membership(1), "red");
+}
+
+TEST_F(NamespaceParameterSelectorTest, Moves) {
+    auto move = prepare("MATCH (n:P {id: $id}) SET n IN $p RETURN namespace(n)");
+    ok(move.get(), with(name("blue"), 1));
+    EXPECT_EQ(membership(1), "blue");
+    ok(move.get(), with(name("GLOBAL"), 1));
+    EXPECT_EQ(membership(1), "");
+    EXPECT_NE(error(move.get(), with(name("Red"), 1)).find("Namespace Red does not exist."),
+        std::string::npos);
+    ok(move.get(), with(name("red"), 1));
+    EXPECT_EQ(membership(1), "red");
+    EXPECT_NE(error(move.get(), with(name("nope"), 1)).find("does not exist"), std::string::npos);
+    EXPECT_NE(error(move.get(), with(names({"blue"}), 1)).find("must be a STRING"),
+        std::string::npos);
+    EXPECT_EQ(membership(1), "red");
+    // MERGE matches in its target (global by default), so name the member's namespace.
+    auto merged = prepare("MERGE (n:P {id: $id} IN blue) ON MATCH SET n IN $p");
+    ok(merged.get(), with(name("blue"), 3));
+    ok(merged.get(), with(name("Mixed Case"), 3));
+    EXPECT_EQ(membership(3), "Mixed Case");
+    // A move's destination policy is checked as for a written one.
+    run("CREATE NODE TABLE Q IN red, blue (id INT64 PRIMARY KEY)");
+    run("CREATE (:Q {id: 1} IN red)");
+    auto policy = prepare("MATCH (q:Q) SET q IN $p");
+    EXPECT_NE(error(policy.get(), name("GLOBAL")).find("not allowed for table Q"),
+        std::string::npos);
+    ok(policy.get(), with(name("blue")));
+    EXPECT_EQ(scalar("MATCH (q:Q) RETURN namespace(q)"), "blue");
+}
+
+TEST_F(NamespaceParameterSelectorTest, DetachDeleteUsesTheParameterBase) {
+    // DETACH DELETE removes the incident edges inside the binding MATCH's base scope; with
+    // `IN $p` that scope is the parameter's value of each execution.
+    run("MATCH (a:P {id:1}), (b:P {id:2}) CREATE (a)-[:R IN GLOBAL]->(b)");
+    auto remove = prepare("MATCH (n:P {id: $id}) IN $p DETACH DELETE n");
+    EXPECT_NE(error(remove.get(), with(names({"red"}), 1)).find("outside its MATCH namespace"),
+        std::string::npos);
+    fails("MATCH (n:P {id: 1}) IN red DETACH DELETE n", "outside its MATCH namespace");
+    EXPECT_NE(error(remove.get(), with(names({"red", "blue"}), 1)).find("outside its MATCH"),
+        std::string::npos);
+    ok(remove.get(), with(names({"red", "blue", "GLOBAL"}), 1));
+    EXPECT_EQ(scalar("MATCH (n:P {id:1}) RETURN count(*)"), "0");
+}
+
+TEST_F(NamespaceParameterSelectorTest, CreateAndDropNamespace) {
+    auto create = prepare("CREATE NAMESPACE $p");
+    ok(create.get(), with(name("n1")));
+    ok(create.get(), with(name("n2")));
+    EXPECT_NE(error(create.get(), name("n1")).find("already exists"), std::string::npos);
+    // Names are case-sensitive (#324): N1 is another namespace. Only the exact text GLOBAL
+    // stands for the implicit namespace; `global` is an ordinary name.
+    ok(create.get(), with(name("N1")));
+    EXPECT_NE(error(create.get(), name("GLOBAL")).find("implicit namespace"), std::string::npos);
+    EXPECT_NE(error(create.get(), name("")).find("empty namespace name"), std::string::npos);
+    ok(create.get(), with(name("global")));
+    EXPECT_NE(error(create.get(), name(nullptr)).find("must not be NULL"), std::string::npos);
+    EXPECT_NE(error(create.get(), names({"n3"})).find("must be a STRING, not"), std::string::npos);
+    auto ifNotExists = prepare("CREATE NAMESPACE IF NOT EXISTS $p");
+    ok(ifNotExists.get(), with(name("n1")));
+    auto read = prepare("MATCH (n:P IN $p) RETURN count(*)");
+    EXPECT_EQ(rows(read.get(), name("n2")), "0");
+    auto drop = prepare("DROP NAMESPACE $p");
+    ok(drop.get(), with(name("n1")));
+    EXPECT_NE(error(drop.get(), name("n1")).find("does not exist"), std::string::npos);
+    EXPECT_EQ(rows(read.get(), name("N1")), "0");
+    ok(drop.get(), with(name("N1")));
+    ok(drop.get(), with(name("global")));
+    EXPECT_NE(error(drop.get(), name("GLOBAL")).find("implicit namespace"), std::string::npos);
+    error(drop.get(), name("red")); // It has members.
+    auto ifExists = prepare("DROP NAMESPACE IF EXISTS $p");
+    ok(ifExists.get(), with(name("n1")));
+    ok(ifExists.get(), with(name("n2")));
+    EXPECT_NE(error(read.get(), name("n2")).find("does not exist"), std::string::npos);
+    // Through Connection::query the parameters are bound at prepare.
+    auto result =
+        connection->execute(create.get(), std::make_pair(std::string("p"), std::string("n4")));
+    EXPECT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    EXPECT_EQ(rows(read.get(), name("n4")), "0");
+}
+
+TEST_F(NamespaceParameterSelectorTest, PreparedWithAFirstValueAndUnsupportedPlaces) {
+    auto statement = prepare("MATCH (n:P IN $p) RETURN n.name ORDER BY n.name", name("red"));
+    EXPECT_EQ(rows(statement.get(), name("blue")), "b");
+    EXPECT_EQ(rows(statement.get(), name("red")), "r1,r2");
+    auto write = prepare("CREATE (:P {id: $id, name: 'w'} IN $p)", name("red"));
+    ok(write.get(), with(name("blue"), 40));
+    EXPECT_EQ(membership(40), "blue");
+    // Run without the parameter (a query, not an execution of a prepared statement), a
+    // selector parameter is an error rather than an unset target.
+    for (const auto* query : {"MATCH (n:P IN $p) RETURN count(*)", "MATCH (n:P) IN $p RETURN n",
+             "CREATE (:P {id: 41} IN $p)", "CREATE (:P {id: 41}) IN $p",
+             "MATCH (n:P {id: 1}) SET n IN $p", "MATCH (n:P {id: 1}) IN $p DETACH DELETE n",
+             "CREATE NAMESPACE $p", "DROP NAMESPACE IF EXISTS $p"}) {
+        fails(query, "Namespace parameter $p has no value.");
+    }
+    EXPECT_EQ(scalar("MATCH (n:P) WHERE n.id = 41 RETURN count(*)"), "0");
+    EXPECT_EQ(membership(1), "red");
+    // Table policies and COPY name their namespaces in the statement.
+    for (const auto* query : {"CREATE NODE TABLE Q IN $p (id INT64 PRIMARY KEY)",
+             "CREATE REL TABLE S IN $p (FROM P TO P)", "COPY P IN $p FROM 'none.csv'"}) {
+        auto ddl = connection->prepare(query);
+        auto failed = ddl->isSuccess() ?
+                          connection->executeWithParams(ddl.get(), with(name("red")))->toString() :
+                          ddl->getErrorMessage();
+        EXPECT_NE(failed.find("not supported"), std::string::npos) << query << "\n" << failed;
+    }
+}
+// A MATCH by LOCAL primary key against a value of an earlier clause is a lookup in the namespace
+// index, as it is for a global key, not a scan of the table per earlier row (RiaGraphDev#318). A
+// LOCAL key is unique in one namespace only: the lookup returns the one row of a selected
+// namespace, and one row per namespace when several are selected or none is.
+TEST_F(NamespaceParameterSelectorTest, LocalKeyLookupAfterAnEarlierClause) {
+    run("CREATE NODE TABLE L(id INT64 LOCAL PRIMARY KEY, v STRING)");
+    run("UNWIND range(1, 6) AS i CREATE (:L {id: i, v: 'g' + cast(i, 'STRING')})");
+    run("UNWIND range(2, 7) AS i CREATE (:L {id: i, v: 'r' + cast(i, 'STRING')} IN red)");
+    run("UNWIND [1, 3, 5] AS i CREATE (:L {id: i, v: 'b' + cast(i, 'STRING')} IN blue)");
+    auto lookups = [&](const std::string& query) {
+        const auto plan = table("EXPLAIN " + query);
+        size_t count = 0;
+        for (auto pos = plan.find("QUERY_PRIMARY_KEY_LOOKUP"); pos != std::string::npos;
+             pos = plan.find("QUERY_PRIMARY_KEY_LOOKUP", pos + 1)) {
+            ++count;
+        }
+        EXPECT_EQ(plan.find("SCAN_NODE_TABLE"), std::string::npos) << query << "\n" << plan;
+        return count;
+    };
+    // One namespace, written in the pattern: the reported shape, one key through an expression.
+    const std::string reported = "UNWIND range(0, 8) AS i MATCH (a:L {id: i} IN red), "
+                                 "(b:L {id: i + 1} IN red) RETURN a.v, b.v ORDER BY i";
+    EXPECT_EQ(lookups(reported), 2u);
+    EXPECT_EQ(table(reported), "r2|r3,r3|r4,r4|r5,r5|r6,r6|r7");
+    EXPECT_EQ(table("UNWIND [3, 3, NULL, 9] AS i MATCH (a:L {id: i} IN blue) RETURN i, a.v"),
+        "3|b3,3|b3");
+    EXPECT_EQ(table("UNWIND [1, 7] AS i MATCH (a:L {id: i} IN GLOBAL) RETURN i, a.v"), "1|g1");
+    // Several namespaces, or none: every namespace holding the key gives a row.
+    const std::string several = "UNWIND [1, 2, 5, 7, 8] AS i MATCH (a:L {id: i} IN red, blue) "
+                                "RETURN i, a.v ORDER BY i, a.v";
+    EXPECT_EQ(lookups(several), 1u);
+    EXPECT_EQ(table(several), "1|b1,2|r2,5|b5,5|r5,7|r7");
+    const std::string all =
+        "UNWIND [1, 2, 5, 7, 8] AS i MATCH (a:L {id: i}) RETURN i, a.v, namespace(a) "
+        "ORDER BY i, a.v";
+    EXPECT_EQ(lookups(all), 1u);
+    EXPECT_EQ(table(all), "1|b1|blue,1|g1|,2|g2|,2|r2|red,5|b5|blue,5|g5|,5|r5|red,7|r7|red");
+    // Two patterns over all namespaces multiply per earlier row.
+    EXPECT_EQ(table("UNWIND [4, 5] AS i MATCH (a:L {id: i}), (b:L {id: i + 1}) "
+                    "RETURN i, a.v, b.v ORDER BY i, a.v, b.v"),
+        "4|g4|b5,4|g4|g5,4|g4|r5,4|r4|b5,4|r4|g5,4|r4|r5,5|b5|g6,5|b5|r6,5|g5|g6,5|g5|r6,"
+        "5|r5|g6,5|r5|r6");
+    // A residual predicate on the looked-up node, and a later clause reading it.
+    EXPECT_EQ(table("UNWIND range(1, 7) AS i MATCH (a:L {id: i}) WHERE a.v STARTS WITH 'b' "
+                    "WITH i, a MATCH (c:L {id: a.id + 1} IN red) RETURN i, a.v, c.v ORDER BY i"),
+        "1|b1|r2,3|b3|r4,5|b5|r6");
+    // The selected namespaces restrict the lookup as they restrict a scan.
+    run("USE NAMESPACE red");
+    EXPECT_EQ(table("UNWIND range(1, 3) AS i MATCH (a:L {id: i}) RETURN a.v ORDER BY i"), "r2,r3");
+    EXPECT_EQ(table("UNWIND range(1, 3) AS i MATCH (a:L {id: i} IN blue) RETURN a.v"), "");
+    run("USE NAMESPACE red, blue");
+    EXPECT_EQ(table("UNWIND range(1, 3) AS i MATCH (a:L {id: i}) RETURN a.v ORDER BY i, a.v"),
+        "b1,r2,b3,r3");
+    EXPECT_EQ(table("UNWIND range(1, 3) AS i MATCH (a:L {id: i} IN blue) RETURN a.v ORDER BY i"),
+        "b1,b3");
+    run("USE NAMESPACE ALL NAMESPACES");
+    // A selector parameter: one cached plan, the namespaces of each execution's value.
+    auto statement =
+        prepare("UNWIND [1, 2, 5, 9] AS i MATCH (a:L {id: i} IN $p) RETURN a.v ORDER BY i, a.v");
+    EXPECT_EQ(rows(statement.get(), name("red")), "r2,r5");
+    EXPECT_EQ(rows(statement.get(), name("blue")), "b1,b5");
+    EXPECT_EQ(rows(statement.get(), name("GLOBAL")), "g1,g2,g5");
+    EXPECT_EQ(rows(statement.get(), names({"blue", "red"})), "b1,r2,b5,r5");
+    EXPECT_EQ(rows(statement.get(), name("Mixed Case")), "");
+    EXPECT_EQ(rows(statement.get(), name("red")), "r2,r5");
+    EXPECT_NE(error(statement.get(), name("nope")).find("Namespace nope does not exist."),
+        std::string::npos);
+    // Rows of the running transaction: new ones are found, deleted ones are not.
+    run("BEGIN TRANSACTION");
+    run("CREATE (:L {id: 1, v: 'r1'} IN red), (:L {id: 8, v: 'b8'} IN blue)");
+    run("MATCH (a:L {id: 5} IN red) DELETE a");
+    EXPECT_EQ(table("UNWIND [1, 5, 8] AS i MATCH (a:L {id: i} IN red) RETURN a.v ORDER BY i"),
+        "r1");
+    EXPECT_EQ(table("UNWIND [1, 5, 8] AS i MATCH (a:L {id: i}) RETURN a.v ORDER BY i, a.v"),
+        "b1,g1,r1,b5,g5,b8");
+    run("ROLLBACK");
+    EXPECT_EQ(table("UNWIND [1, 5, 8] AS i MATCH (a:L {id: i} IN red) RETURN a.v ORDER BY i"),
+        "r5");
+    // The lookup feeds a write, the statement shape of #221.
+    run("CREATE REL TABLE E(FROM L TO L)");
+    run("UNWIND range(2, 6) AS i MATCH (a:L {id: i} IN red), (b:L {id: i + 1} IN red) "
+        "CREATE (a)-[:E IN red]->(b)");
+    EXPECT_EQ(table("MATCH (a:L)-[:E]->(b:L) RETURN a.v, b.v ORDER BY a.id"),
+        "r2|r3,r3|r4,r4|r5,r5|r6,r6|r7");
+}
+
+// Every row of a query, columns joined by '|', rows by ',' in result order.
+std::string allRows(Connection& connection, const std::string& query) {
+    auto result = connection.query(query);
+    if (!result->isSuccess()) {
+        ADD_FAILURE() << query << "\n" << result->getErrorMessage();
+        return "<error>";
+    }
+    std::string text;
+    while (result->hasNext()) {
+        auto row = result->getNext();
+        text += text.empty() ? "" : ",";
+        for (auto i = 0u; i < row->len(); ++i) {
+            text += (i ? "|" : "") + row->getValue(i)->toString();
+        }
+    }
+    return text;
+}
+
+// Namespace names are case-sensitive, as labels are in Cypher (#324): `red` and `RED` are two
+// namespaces, each with its own LOCAL key domain. A name in a query is an identifier matched
+// exactly; namespace(x) returns the declared spelling and compares as a string. Only the keyword
+// GLOBAL, in any casing, is the implicit namespace; quoted, `GLOBAL` is an ordinary name. As a
+// parameter value only the exact text 'GLOBAL' is the implicit namespace.
+class NamespaceCaseSensitiveTest : public NamespaceParameterSelectorTest {
+protected:
+    void SetUp() override {
+        NamespaceParameterSelectorTest::SetUp();
+        run("CREATE NAMESPACE RED");
+        run("CREATE NODE TABLE L(id INT64 LOCAL PRIMARY KEY, name STRING)");
+        run("CREATE REL TABLE E(FROM L TO L)");
+        run("CREATE (:L {id:1, name:'lower'} IN red), (:L {id:1, name:'upper'} IN RED)");
+    }
+    std::string all(const std::string& query) { return allRows(*connection, query); }
+    Parameters withID(const char* p, int64_t id) { return with(name(p), id); }
+};
+
+TEST_F(NamespaceCaseSensitiveTest, NamesDifferingOnlyInCaseAreTwoNamespaces) {
+    EXPECT_EQ(all("CALL show_namespaces() WHERE name IN ['red', 'RED'] RETURN name ORDER BY id"),
+        "red,RED");
+    fails("CREATE NAMESPACE red", "Namespace red already exists.");
+    fails("CREATE NAMESPACE RED", "Namespace RED already exists.");
+    run("CREATE NAMESPACE IF NOT EXISTS RED");
+    EXPECT_EQ(scalar("CALL show_namespaces() RETURN count(*)"), "5");
+    // Inline and outer selectors, single and listed, and LOCAL point lookups.
+    EXPECT_EQ(all("MATCH (n:L IN red) RETURN n.name, namespace(n)"), "lower|red");
+    EXPECT_EQ(all("MATCH (n:L IN RED) RETURN n.name, namespace(n)"), "upper|RED");
+    EXPECT_EQ(all("MATCH (n:L {id:1} IN RED) RETURN n.name"), "upper");
+    EXPECT_EQ(all("MATCH (n:L) IN RED RETURN n.name"), "upper");
+    EXPECT_EQ(all("MATCH (n:L) IN red, RED RETURN n.name ORDER BY n.name"), "lower,upper");
+    EXPECT_EQ(all("MATCH (n:L IN RED, GLOBAL) IN ALL NAMESPACES RETURN n.name"), "upper");
+    // A name in another casing is an error for a selector and matches nothing in a predicate.
+    for (const auto* query : {"MATCH (n:L IN Red) RETURN n", "MATCH (n:L) IN Red RETURN n",
+             "MATCH (n:L) IN red, Red RETURN n", "MATCH ()-[e:E IN Red]->() RETURN e",
+             "CREATE (:L {id:9} IN Red)", "CREATE (:L {id:9}) IN Red", "MERGE (:L {id:9} IN Red)",
+             "MATCH (n:L IN red) SET n IN Red", "USE NAMESPACE Red", "DROP NAMESPACE Red",
+             "ALTER NAMESPACE Red RENAME TO pink",
+             "CREATE NODE TABLE Q IN Red (id INT64 PRIMARY KEY)",
+             "ALTER TABLE L SET NAMESPACES Red", "ALTER TABLE L ADD TO NAMESPACE Red"}) {
+        fails(query, "Namespace Red does not exist.");
+    }
+    EXPECT_EQ(scalar("MATCH (n:L) WHERE namespace(n) = 'Red' RETURN count(*)"), "0");
+    EXPECT_EQ(all("MATCH (n:L) WHERE namespace(n) = 'RED' RETURN n.name"), "upper");
+    EXPECT_EQ(all("MATCH (n:L) WHERE namespace(n) IN ['red', 'Red'] RETURN n.name"), "lower");
+    // Each namespace is its own LOCAL key domain.
+    fails("CREATE (:L {id:1} IN RED)", "Duplicate LOCAL primary key");
+    EXPECT_EQ(all("MERGE (n:L {id:1} IN RED) RETURN n.name"), "upper");
+    EXPECT_EQ(all("MERGE (n:L {id:2} IN RED) ON CREATE SET n.name = 'merged' RETURN namespace(n)"),
+        "RED");
+    run("CREATE (:L {id:3, name:'outer'}) IN RED");
+    EXPECT_EQ(scalar("MATCH (n:L) IN red RETURN count(*)"), "1");
+    EXPECT_EQ(scalar("MATCH (n:L) IN RED RETURN count(*)"), "3");
+    // Relationships, and the session selection.
+    run("MATCH (a:L {id:1} IN red), (b:L {id:1} IN RED) CREATE (a)-[:E IN RED]->(b)");
+    EXPECT_EQ(all("MATCH (a:L)-[e:E IN RED]->(b:L) RETURN a.name, namespace(e), b.name"),
+        "lower|RED|upper");
+    EXPECT_EQ(scalar("MATCH ()-[e:E IN red]->() RETURN count(*)"), "0");
+    run("USE NAMESPACE RED");
+    EXPECT_EQ(scalar("MATCH (n:L) RETURN count(*)"), "3");
+    EXPECT_EQ(scalar("CREATE (n:L {id:4}) RETURN namespace(n)"), "RED");
+    run("USE NAMESPACE red");
+    EXPECT_EQ(scalar("MATCH (n:L) RETURN count(*)"), "1");
+    run("USE NAMESPACE ALL NAMESPACES");
+    // Table policies name them apart.
+    run("CREATE NODE TABLE Q IN RED (id INT64 PRIMARY KEY)");
+    fails("CREATE (:Q {id:1} IN red)", "not allowed for table Q");
+    run("CREATE (:Q {id:1} IN RED)");
+    run("ALTER TABLE Q ADD TO NAMESPACE red");
+    run("CREATE (:Q {id:2} IN red)");
+    EXPECT_EQ(all("CALL namespace_info('Q') RETURN allowed_namespaces, element_counts"),
+        "`red`, `RED`|GLOBAL=0, `red`=1, `blue`=0, `Mixed Case`=0, `RED`=1");
+}
+
+TEST_F(NamespaceCaseSensitiveTest, MovesDropAndRenameKeepTheNamespacesApart) {
+    run("CREATE (:L {id:5, name:'five'} IN red)");
+    run("MATCH (n:L {id:5}) SET n IN RED");
+    EXPECT_EQ(scalar("MATCH (n:L {id:5}) RETURN namespace(n)"), "RED");
+    // The key left red's domain and entered RED's.
+    run("CREATE (:L {id:5, name:'again'} IN red)");
+    fails("MATCH (n:L {id:5} IN red) SET n IN RED", "Duplicate LOCAL primary key");
+    run("MATCH (n:L {id:5} IN red) DELETE n");
+    run("MATCH (n:L {id:5} IN RED) SET n IN red");
+    EXPECT_EQ(all("MATCH (n:L {id:5}) RETURN n.name, namespace(n)"), "five|red");
+    // MERGE ... ON MATCH SET moves too.
+    run("MERGE (n:L {id:5} IN red) ON MATCH SET n IN RED");
+    EXPECT_EQ(scalar("MATCH (n:L {id:5}) RETURN namespace(n)"), "RED");
+    // Renaming onto the other's spelling is taken; another casing is free.
+    fails("ALTER NAMESPACE red RENAME TO RED", "Namespace RED already exists.");
+    run("ALTER NAMESPACE red RENAME TO Red");
+    EXPECT_EQ(all("MATCH (n:L IN Red) RETURN n.name, namespace(n)"), "lower|Red");
+    fails("MATCH (n:L IN red) RETURN n", "Namespace red does not exist.");
+    EXPECT_EQ(scalar("MATCH (n:L) IN RED RETURN count(*)"), "2");
+    // Dropping one leaves the other.
+    run("MATCH (n:L IN RED) DELETE n");
+    run("DROP NAMESPACE RED");
+    fails("MATCH (n:L IN RED) RETURN n", "Namespace RED does not exist.");
+    EXPECT_EQ(all("MATCH (n:L IN Red) RETURN n.name"), "lower");
+    // Now RED is free, and Red can take it; its members follow the identity.
+    run("ALTER NAMESPACE Red RENAME TO RED");
+    EXPECT_EQ(all("MATCH (n:L IN RED) RETURN n.name, namespace(n)"), "lower|RED");
+    fails("DROP NAMESPACE red", "Namespace red does not exist.");
+    run("DROP NAMESPACE IF EXISTS red");
+    // Rollback restores both spellings.
+    run("CREATE NAMESPACE red");
+    run("BEGIN TRANSACTION");
+    run("ALTER NAMESPACE RED RENAME TO Red");
+    run("DROP NAMESPACE red");
+    run("ALTER NAMESPACE Red RENAME TO red");
+    EXPECT_EQ(all("MATCH (n:L IN red) RETURN n.name"), "lower");
+    run("ROLLBACK");
+    EXPECT_EQ(all("MATCH (n:L IN RED) RETURN n.name"), "lower");
+    EXPECT_EQ(scalar("MATCH (n:L IN red) RETURN count(*)"), "0");
+}
+
+TEST_F(NamespaceCaseSensitiveTest, ParametersAreNamesMatchedExactly) {
+    // One prepared statement per form, reused with names in changing case.
+    auto read = prepare("MATCH (n:L IN $p) RETURN n.name ORDER BY n.name");
+    auto outer = prepare("MATCH (n:L) IN $p RETURN n.name ORDER BY n.name");
+    auto predicate = prepare("MATCH (n:L) WHERE namespace(n) = $p RETURN n.name");
+    for (auto round = 0; round < 2; ++round) {
+        for (auto* statement : {read.get(), outer.get()}) {
+            EXPECT_EQ(rows(statement, name("red")), "lower");
+            EXPECT_EQ(rows(statement, name("RED")), "upper");
+            EXPECT_NE(error(statement, name("Red")).find("Namespace Red does not exist."),
+                std::string::npos);
+            EXPECT_EQ(rows(statement, names({"RED", "red"})), "lower,upper");
+            EXPECT_NE(error(statement, names({"red", "Red"})).find("Namespace Red does not exist"),
+                std::string::npos);
+        }
+        EXPECT_EQ(rows(predicate.get(), name("RED")), "upper");
+        EXPECT_EQ(rows(predicate.get(), name("Red")), "");
+        EXPECT_EQ(rows(predicate.get(), name("red")), "lower");
+    }
+    // Writes, MERGE and moves take the same names.
+    auto create = prepare("CREATE (n:L {id: $id, name: 'w'} IN $p) RETURN namespace(n)");
+    EXPECT_EQ(table(create.get(), withID("RED", 10)), "RED");
+    EXPECT_EQ(table(create.get(), withID("red", 10)), "red");
+    EXPECT_NE(error(create.get(), withID("Red", 11)).find("Namespace Red does not exist."),
+        std::string::npos);
+    auto merge = prepare("MERGE (n:L {id: $id} IN $p) ON CREATE SET n.name = 'm' RETURN n.name");
+    EXPECT_EQ(table(merge.get(), withID("RED", 10)), "w");
+    EXPECT_EQ(table(merge.get(), withID("RED", 12)), "m");
+    EXPECT_EQ(table(merge.get(), withID("red", 12)), "m");
+    auto move = prepare("MATCH (n:L {id: $id}) WHERE namespace(n) = 'red' SET n IN $p RETURN "
+                        "namespace(n)");
+    EXPECT_NE(error(move.get(), withID("RED", 12)).find("Duplicate LOCAL primary key"),
+        std::string::npos);
+    EXPECT_NE(error(move.get(), withID("Red", 1)).find("does not exist"), std::string::npos);
+    // Only the exact text GLOBAL is the implicit namespace.
+    EXPECT_EQ(table(move.get(), withID("GLOBAL", 1)), "");
+    EXPECT_EQ(scalar("MATCH (n:L {name:'lower'}) RETURN namespace(n) IS NULL"), "True");
+    EXPECT_NE(error(read.get(), name("global")).find("Namespace global does not exist."),
+        std::string::npos);
+    EXPECT_EQ(rows(read.get(), name("GLOBAL")), "lower");
+}
+
+TEST_F(NamespaceCaseSensitiveTest, QuotedGlobalIsAnOrdinaryName) {
+    // The keyword, in any casing, is the implicit namespace and cannot be defined.
+    for (const auto* query : {"CREATE NAMESPACE GLOBAL", "CREATE NAMESPACE global",
+             "CREATE NAMESPACE IF NOT EXISTS Global", "DROP NAMESPACE GLOBAL",
+             "DROP NAMESPACE IF EXISTS global", "ALTER NAMESPACE GLOBAL RENAME TO x",
+             "ALTER NAMESPACE red RENAME TO global"}) {
+        fails(query, "Binder exception: GLOBAL is the implicit namespace and cannot be used as a "
+                     "named namespace.");
+    }
+    // Quoted, GLOBAL and global are names.
+    run("CREATE NAMESPACE `GLOBAL`");
+    run("CREATE NAMESPACE `global`");
+    run("CREATE (:L {id:1, name:'quoted'} IN `GLOBAL`), (:L {id:1, name:'implicit'} IN GLOBAL), "
+        "(:L {id:1, name:'lowercase'} IN `global`)");
+    EXPECT_EQ(all("MATCH (n:L IN GLOBAL) RETURN n.name"), "implicit");
+    EXPECT_EQ(all("MATCH (n:L IN global) RETURN n.name"), "implicit");
+    EXPECT_EQ(all("MATCH (n:L IN `GLOBAL`) RETURN n.name, namespace(n)"), "quoted|GLOBAL");
+    EXPECT_EQ(all("MATCH (n:L IN `global`) RETURN n.name, namespace(n)"), "lowercase|global");
+    EXPECT_EQ(all("MATCH (n:L) IN GLOBAL, `GLOBAL` RETURN n.name ORDER BY n.name"),
+        "implicit,quoted");
+    // namespace(x) of the implicit namespace stays NULL, so only the named one equals 'GLOBAL'.
+    EXPECT_EQ(all("MATCH (n:L) WHERE namespace(n) = 'GLOBAL' RETURN n.name"), "quoted");
+    EXPECT_EQ(all("MATCH (n:L) WHERE namespace(n) IS NULL RETURN n.name"), "implicit");
+    // A parameter 'GLOBAL' is the implicit namespace, so the quoted one is not reachable by it.
+    auto read = prepare("MATCH (n:L IN $p) RETURN n.name");
+    EXPECT_EQ(rows(read.get(), name("GLOBAL")), "implicit");
+    EXPECT_EQ(rows(read.get(), name("global")), "lowercase");
+    auto drop = prepare("DROP NAMESPACE $p");
+    EXPECT_NE(error(drop.get(), name("GLOBAL")).find("implicit namespace"), std::string::npos);
+    EXPECT_EQ(scalar("CALL show_namespaces() WHERE name = 'GLOBAL' RETURN count(*)"), "2");
+    EXPECT_EQ(scalar("CALL show_namespaces() WHERE name = 'GLOBAL' AND id = 0 RETURN count(*)"),
+        "1");
+    // Writes, moves, policies and session selection tell them apart.
+    run("MATCH (n:L {name:'quoted'}) DELETE n");
+    run("MATCH (n:L {name:'implicit'}) SET n IN `GLOBAL`");
+    EXPECT_EQ(scalar("MATCH (n:L {name:'implicit'}) RETURN namespace(n)"), "GLOBAL");
+    run("MATCH (n:L {name:'implicit'}) SET n IN GLOBAL");
+    run("CREATE NODE TABLE Q IN `GLOBAL` (id INT64 PRIMARY KEY)");
+    fails("CREATE (:Q {id:1})", "not allowed for table Q");
+    run("CREATE (:Q {id:1} IN `GLOBAL`)");
+    run("ALTER TABLE Q ADD TO NAMESPACE GLOBAL");
+    EXPECT_EQ(all("CALL namespace_info('Q') RETURN allowed_namespaces"), "GLOBAL, `GLOBAL`");
+    run("USE NAMESPACE `GLOBAL`");
+    EXPECT_EQ(scalar("MATCH (n:Q) RETURN count(*)"), "1");
+    EXPECT_EQ(scalar("MATCH (n:L) RETURN count(*)"), "0");
+    run("USE NAMESPACE GLOBAL");
+    EXPECT_EQ(all("MATCH (n:L) RETURN n.name"), "implicit");
+    run("USE NAMESPACE ALL NAMESPACES");
+    fails("DROP NAMESPACE `GLOBAL`", "is referenced by a table policy");
+    run("MATCH (n:Q) DELETE n");
+    run("ALTER TABLE Q REMOVE FROM NAMESPACE `GLOBAL`");
+    run("DROP NAMESPACE `GLOBAL`");
+    EXPECT_EQ(scalar("CALL show_namespaces() WHERE name = 'GLOBAL' RETURN id"), "0");
+}
+
+TEST_F(NamespaceCaseSensitiveTest, QuotedNamesKeepEveryCharacter) {
+    // Spaces, a dot, both quotes, a backtick (doubled when quoted), non-ASCII, a keyword.
+    const std::vector<std::pair<std::string, std::string>> spellings{{"`a b.c'd\"e`", "a b.c'd\"e"},
+        {"`x``y`", "x`y"}, {"`ünï`", "ünï"}, {"`ÜNÏ`", "ÜNÏ"}, {"`match`", "match"},
+        {"`MATCH`", "MATCH"}};
+    auto read = prepare("MATCH (n:L IN $p) RETURN n.name");
+    auto predicate = prepare("MATCH (n:L) WHERE namespace(n) = $p RETURN n.name");
+    int64_t id = 100;
+    for (const auto& [quoted, text] : spellings) {
+        SCOPED_TRACE(text);
+        run("CREATE NAMESPACE " + quoted);
+        run("CREATE (:L {id:" + std::to_string(id++) + ", name:'" +
+            (text == "a b.c'd\"e" ? std::string("odd") : text) + "'} IN " + quoted + ")");
+        const auto expected = text == "a b.c'd\"e" ? std::string("odd") : text;
+        EXPECT_EQ(all("MATCH (n:L IN " + quoted + ") RETURN n.name"), expected);
+        EXPECT_EQ(all("MATCH (n:L) IN " + quoted + " RETURN namespace(n)"), text);
+        EXPECT_EQ(rows(read.get(), name(text.c_str())), expected);
+        EXPECT_EQ(rows(predicate.get(), name(text.c_str())), expected);
+    }
+    EXPECT_EQ(all("CALL show_namespaces() RETURN name ORDER BY id"),
+        "GLOBAL,red,blue,Mixed Case,RED,a b.c'd\"e,x`y,ünï,ÜNÏ,match,MATCH");
+    // Non-ASCII case folding has never applied: ünï and ÜNÏ were distinct before, too. ASCII
+    // letters in another case are a different name in both forms.
+    fails("MATCH (n:L IN `Match`) RETURN n", "Namespace Match does not exist.");
+    EXPECT_EQ(all("CALL namespace_info('L') RETURN element_counts"),
+        "GLOBAL=0, `red`=1, `blue`=0, `Mixed Case`=0, `RED`=1, `a b.c'd\"e`=1, `x``y`=1, "
+        "`ünï`=1, `ÜNÏ`=1, `match`=1, `MATCH`=1");
+    run("ALTER NAMESPACE `x``y` RENAME TO `X``Y`");
+    EXPECT_EQ(all("MATCH (n:L IN `X``Y`) RETURN namespace(n)"), "X`Y");
+}
+
+// A database keeps every namespace name in its declared spelling, through WAL replay, a
+// checkpoint, EXPORT DATABASE / IMPORT DATABASE and COPY ... IN, including names that differ only
+// in case and quoted names (#324).
+TEST_F(NamespacePersistenceTest, CaseSensitiveAndQuotedNamesSurviveReopenAndExportImport) {
+    const auto all = [&](const std::string& query) { return allRows(*connection, query); };
+    const std::vector<std::string> quoted{"red", "RED", "`GLOBAL`", "`a b.c'd\"e`", "`x``y`",
+        "`ünï`", "`match`"};
+    // red, RED, `GLOBAL`, the tables and a COPY ... IN go through a checkpoint: a COPY is made
+    // durable by the checkpoint it forces, which this fixture's configuration turns off. The other
+    // names, a rename to another casing and every created row are only in the WAL at the first
+    // reopen.
+    for (auto i = 0u; i < 3; ++i) {
+        run("CREATE NAMESPACE " + quoted[i]);
+    }
+    run("CREATE NODE TABLE L(id INT64 LOCAL PRIMARY KEY, name STRING)");
+    run("CREATE NODE TABLE Q IN RED, `GLOBAL`, GLOBAL (id INT64 PRIMARY KEY)");
+    run("CREATE REL TABLE E(FROM L TO L)");
+    const auto nodesFile = directory / "nodes.csv";
+    {
+        std::ofstream file(nodesFile);
+        file << "id,name\n2,copied\n";
+    }
+    run("COPY L IN RED FROM '" + nodesFile.generic_string() + "' (HEADER=true)");
+    fails("COPY L IN Red FROM '" + nodesFile.generic_string() + "' (HEADER=true)",
+        "Namespace Red does not exist.");
+    run("CHECKPOINT");
+    for (auto i = 3u; i + 1 < quoted.size(); ++i) {
+        run("CREATE NAMESPACE " + quoted[i]);
+    }
+    run("CREATE NAMESPACE `Match`");
+    run("ALTER NAMESPACE `Match` RENAME TO `match`");
+    for (auto i = 0u; i < quoted.size(); ++i) {
+        run("CREATE (:L {id:1, name:'n" + std::to_string(i) + "'} IN " + quoted[i] + ")");
+    }
+    run("CREATE (:L {id:1, name:'implicit'}), (:Q {id:1} IN RED), (:Q {id:2} IN `GLOBAL`), "
+        "(:Q {id:3})");
+    run("MATCH (a:L {id:1} IN red), (b:L {id:1} IN RED) CREATE (a)-[:E IN RED]->(b)");
+    const auto check = [&](const std::string& when) {
+        SCOPED_TRACE(when);
+        EXPECT_EQ(all("CALL show_namespaces() RETURN name ORDER BY id"),
+            "GLOBAL,red,RED,GLOBAL,a b.c'd\"e,x`y,ünï,match");
+        EXPECT_EQ(all("MATCH (n:L) RETURN n.name, namespace(n) ORDER BY n.name"),
+            "copied|RED,implicit|,n0|red,n1|RED,n2|GLOBAL,n3|a b.c'd\"e,n4|x`y,n5|ünï,n6|match");
+        EXPECT_EQ(all("MATCH (n:L {id:1} IN RED) RETURN n.name"), "n1");
+        EXPECT_EQ(all("MATCH (n:L {id:1}) IN red RETURN n.name"), "n0");
+        EXPECT_EQ(all("MATCH (n:L IN `GLOBAL`) RETURN n.name"), "n2");
+        EXPECT_EQ(all("MATCH (n:L IN GLOBAL) RETURN n.name"), "implicit");
+        EXPECT_EQ(all("MATCH (n:L IN `x``y`) RETURN n.name"), "n4");
+        EXPECT_EQ(all("MATCH (a:L)-[e:E IN RED]->(b:L) RETURN a.name, b.name"), "n0|n1");
+        EXPECT_EQ(all("MATCH (q:Q) RETURN q.id, namespace(q) ORDER BY q.id"), "1|RED,2|GLOBAL,3|");
+        EXPECT_EQ(all("CALL namespace_info('Q') RETURN allowed_namespaces"),
+            "GLOBAL, `RED`, `GLOBAL`");
+        fails("MATCH (n:L IN Red) RETURN n", "Namespace Red does not exist.");
+        fails("CREATE (:L {id:1} IN RED)", "Duplicate LOCAL primary key");
+    };
+    check("before reopen");
+    reopen(); // From the WAL: no checkpoint on close in this fixture.
+    check("after WAL replay");
+    run("CHECKPOINT");
+    reopen();
+    check("after checkpoint");
+    const auto exportPath = directory / "export";
+    run("EXPORT DATABASE '" + exportPath.generic_string() + "'");
+    connection.reset();
+    database.reset();
+    SystemConfig config;
+    config.bufferPoolSize = 64 * 1024 * 1024;
+    database = std::make_unique<Database>((directory / "imported").string(), config);
+    connection = std::make_unique<Connection>(database.get());
+    run("IMPORT DATABASE '" + exportPath.generic_string() + "'");
+    check("after export and import");
+}
 } // namespace

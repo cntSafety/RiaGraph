@@ -1,5 +1,6 @@
 #include "binder/expression/literal_expression.h"
 #include "binder/expression/node_rel_expression.h"
+#include "binder/expression/parameter_expression.h"
 #include "binder/expression/scalar_function_expression.h"
 #include "binder/expression_binder.h"
 #include "catalog/catalog.h"
@@ -8,6 +9,8 @@
 #include "catalog/namespace_catalog.h"
 #include "common/exception/binder.h"
 #include "common/exception/runtime.h"
+#include "common/types/value/nested.h"
+#include "function/list/vector_list_functions.h"
 #include "function/rewrite_function.h"
 #include "function/scalar_function.h"
 #include "function/schema/namespace_functions.h"
@@ -65,17 +68,21 @@ bool isImplicitGlobal(const Owners& owners, main::ClientContext* context) {
 
 struct NamespaceBindData final : FunctionBindData {
     NamespaceBindData(Owners owners, NamespaceSet scope, bool predicate,
-        main::ClientContext* context, bool assertion = false)
+        main::ClientContext* context, bool assertion = false,
+        std::shared_ptr<const NamespaceScopeSource> source = nullptr)
         : FunctionBindData{predicate ? LogicalType::BOOL() : LogicalType::STRING()},
           owners{std::move(owners)}, scope{std::move(scope)}, predicate{predicate},
-          assertion{assertion} {
+          assertion{assertion}, source{std::move(source)} {
         clientContext = context;
     }
 
     Owners owners;
+    // With a source, the scope is the source's value as resolved for the current execution.
     NamespaceSet scope;
     bool predicate;
     bool assertion;
+    std::shared_ptr<const NamespaceScopeSource> source;
+    bool scopeResolved = false;
     transaction_t transactionID = INVALID_TRANSACTION;
     std::unordered_map<table_id_t, std::unique_ptr<catalog::NamespaceReadState>> readers;
     table_id_t currentTable = INVALID_TABLE_ID;
@@ -85,7 +92,7 @@ struct NamespaceBindData final : FunctionBindData {
 
     std::unique_ptr<FunctionBindData> copy() const override {
         return std::make_unique<NamespaceBindData>(owners, scope, predicate, clientContext,
-            assertion);
+            assertion, source);
     }
 
     transaction::Transaction* beginVector() {
@@ -96,6 +103,11 @@ struct NamespaceBindData final : FunctionBindData {
             currentTable = INVALID_TABLE_ID;
             currentReader = nullptr;
             transactionID = transaction->getID();
+            scopeResolved = false;
+        }
+        if (source && !scopeResolved) {
+            scope = source->resolve(transaction);
+            scopeResolved = true;
         }
         return transaction;
     }
@@ -202,16 +214,27 @@ bool selectNamespace(const std::vector<std::shared_ptr<ValueVector>>& parameters
     return count != 0;
 }
 
+// Evaluator initialisation, once per execution: the parameter may hold another value now, so
+// the scope is resolved again with the first vector, as a parameter literal is read again.
+void resetNamespaceScope(FunctionBindData* bindData,
+    const std::vector<std::shared_ptr<ValueVector>>& /*parameters*/,
+    std::shared_ptr<ValueVector>& /*result*/) {
+    static_cast<NamespaceBindData*>(bindData)->scopeResolved = false;
+}
+
 std::shared_ptr<Expression> makeExpression(std::shared_ptr<Expression> internalID, Owners owners,
     NamespaceSet scope, bool predicate, main::ClientContext* context, std::string uniqueName,
-    bool assertion = false) {
+    bool assertion = false, std::shared_ptr<const NamespaceScopeSource> source = nullptr) {
     auto function =
         std::make_unique<ScalarFunction>(predicate ? "NAMESPACE_MATCH" : NamespaceFunction::name,
             std::vector<LogicalTypeID>{LogicalTypeID::INTERNAL_ID},
             predicate ? LogicalTypeID::BOOL : LogicalTypeID::STRING, executeNamespace,
             predicate ? selectNamespace : scalar_func_select_t{});
+    if (source) {
+        function->compileFunc = resetNamespaceScope;
+    }
     auto data = std::make_unique<NamespaceBindData>(std::move(owners), std::move(scope), predicate,
-        context, assertion);
+        context, assertion, std::move(source));
     return std::make_shared<ScalarFunctionExpression>(ExpressionType::FUNCTION, std::move(function),
         std::move(data), expression_vector{std::move(internalID)}, std::move(uniqueName));
 }
@@ -228,7 +251,195 @@ std::shared_ptr<Expression> createGlobalNamespace(const ExpressionBinder& binder
         std::format("{}({})", NamespaceFunction::name, internalID.toString()));
 }
 
+bool isNamespaceFunction(const Expression& expression) {
+    return expression.expressionType == ExpressionType::FUNCTION &&
+           expression.constCast<ScalarFunctionExpression>().getFunction().name ==
+               NamespaceFunction::name;
+}
+
+// A value read when the plan runs (cf. LiteralExpressionEvaluator) holding one name, or a list
+// of names for IN. Anything computed, or cast to a string, keeps the general comparison.
+bool isNameSource(const Expression& expression, bool list) {
+    if (expression.expressionType != ExpressionType::PARAMETER &&
+        expression.expressionType != ExpressionType::LITERAL) {
+        return false;
+    }
+    const auto& type = expression.getDataType();
+    if (!list) {
+        return type.getLogicalTypeID() == LogicalTypeID::STRING;
+    }
+    return type.getLogicalTypeID() == LogicalTypeID::LIST &&
+           ListType::getChildType(type).getLogicalTypeID() == LogicalTypeID::STRING;
+}
+
+const NamespaceBindData* getMatchData(const Expression& predicate, const Expression& internalID) {
+    if (predicate.expressionType != ExpressionType::FUNCTION) {
+        return nullptr;
+    }
+    const auto& function = predicate.constCast<ScalarFunctionExpression>();
+    if (function.getFunction().name != "NAMESPACE_MATCH" ||
+        function.getChild(0)->getUniqueName() != internalID.getUniqueName()) {
+        return nullptr;
+    }
+    const auto* data = static_cast<const NamespaceBindData*>(function.getBindData());
+    return data->assertion ? nullptr : data;
+}
+
 } // namespace
+
+NamespaceSet resolveNamespaceSelector(const Value& value, const catalog::Catalog* owner,
+    const transaction::Transaction* transaction, const std::string& parameter, bool list) {
+    const auto& type = value.getDataType();
+    const auto isList = type.getLogicalTypeID() == LogicalTypeID::LIST;
+    // An empty or all-NULL list from a client binding carries no element type.
+    const auto typeOK =
+        type.getLogicalTypeID() == LogicalTypeID::STRING ||
+        (list && isList &&
+            (ListType::getChildType(type).getLogicalTypeID() == LogicalTypeID::STRING ||
+                ListType::getChildType(type).getLogicalTypeID() == LogicalTypeID::ANY)) ||
+        (type.getLogicalTypeID() == LogicalTypeID::ANY && value.isNull());
+    if (!typeOK) {
+        throw BinderException(std::format("Namespace parameter {} must be a STRING{}, not {}.",
+            parameter, list ? " or STRING[]" : "", type.toString()));
+    }
+    const auto nullError = [&]() {
+        return BinderException(std::format(
+            "Namespace parameter {} is NULL. Use 'GLOBAL' for the global namespace.", parameter));
+    };
+    if (value.isNull()) {
+        throw nullError();
+    }
+    const auto* namespaces = owner ? owner->getNamespaces() : nullptr;
+    std::vector<namespace_id_t> ids;
+    const auto add = [&](const Value& name) {
+        if (name.isNull()) {
+            throw nullError();
+        }
+        const auto& text = name.getValue<std::string>();
+        if (text.empty()) {
+            throw BinderException(
+                std::format("Namespace parameter {} holds an empty namespace name.", parameter));
+        }
+        // A value has no keyword form, so the exact text GLOBAL stands for the keyword: the global
+        // namespace. Any other text is a name, matched exactly (section 3.1); a namespace created
+        // as the quoted name `GLOBAL` is therefore not reachable through a parameter.
+        if (text == "GLOBAL") {
+            ids.push_back(GLOBAL_NAMESPACE_ID);
+        } else if (!namespaces) {
+            throw BinderException("Namespace " + text + " does not exist.");
+        } else {
+            ids.push_back(namespaces->resolve(transaction, text));
+        }
+    };
+    if (isList) {
+        for (auto i = 0u; i < NestedVal::getChildrenSize(&value); ++i) {
+            add(*NestedVal::getChildVal(&value, i));
+        }
+        if (ids.empty()) {
+            throw BinderException("A finite namespace selection must not be empty.");
+        }
+    } else {
+        add(value);
+    }
+    return NamespaceSet::finite(std::move(ids));
+}
+
+std::shared_ptr<const NamespaceScopeSource> NamespaceScopeSource::selector(
+    std::shared_ptr<Expression> parameter, std::string name, const catalog::Catalog* owner,
+    bool bound) {
+    auto result = std::make_shared<NamespaceScopeSource>(std::move(parameter), owner);
+    result->isSelector = true;
+    result->bound = bound;
+    result->label = "$" + std::move(name);
+    return result;
+}
+
+NamespaceSet NamespaceScopeSource::bake(const transaction::Transaction* transaction) const {
+    DASSERT(isSelector);
+    names->constCast<ParameterExpression>().markBakedIntoPlan();
+    return bound ? resolve(transaction) : NamespaceSet{};
+}
+
+NamespaceSet NamespaceScopeSource::resolve(const transaction::Transaction* transaction) const {
+    const auto value = names->expressionType == ExpressionType::PARAMETER ?
+                           names->constCast<ParameterExpression>().getValue() :
+                           names->constCast<LiteralExpression>().getValue();
+    if (isSelector) {
+        // Only a statement run without its parameters (Connection::query) gets here unbound.
+        if (!bound) {
+            throw BinderException(std::format("Namespace parameter {} has no value.", label));
+        }
+        return resolveNamespaceSelector(value, owner, transaction, label, true);
+    }
+    const auto* namespaces = owner->getNamespaces();
+    if (value.isNull() || namespaces == nullptr) {
+        return NamespaceSet::none();
+    }
+    std::vector<namespace_id_t> ids;
+    const auto add = [&](const Value& name) {
+        if (name.isNull() || name.getDataType().getLogicalTypeID() != LogicalTypeID::STRING) {
+            return;
+        }
+        if (const auto id = namespaces->find(transaction, name.getValue<std::string>())) {
+            ids.push_back(*id);
+        }
+    };
+    if (value.getDataType().getLogicalTypeID() == LogicalTypeID::LIST) {
+        for (auto i = 0u; i < NestedVal::getChildrenSize(&value); ++i) {
+            add(*NestedVal::getChildVal(&value, i));
+        }
+    } else {
+        add(value);
+    }
+    return NamespaceSet::finite(std::move(ids));
+}
+
+std::string NamespaceScopeSource::toString() const {
+    return isSelector ? label : names->toString();
+}
+
+std::shared_ptr<Expression> rewriteNamespaceComparison(
+    const std::shared_ptr<Expression>& predicate) {
+    std::shared_ptr<Expression> function;
+    std::shared_ptr<Expression> names;
+    bool list = false;
+    if (predicate->expressionType == ExpressionType::EQUALS) {
+        function = predicate->getChild(0);
+        names = predicate->getChild(1);
+        if (!isNamespaceFunction(*function)) {
+            std::swap(function, names);
+        }
+    } else if (predicate->expressionType == ExpressionType::FUNCTION &&
+               predicate->constCast<ScalarFunctionExpression>().getFunction().name ==
+                   ListContainsFunction::name) {
+        // x IN list binds as LIST_CONTAINS(list, x).
+        names = predicate->getChild(0);
+        function = predicate->getChild(1);
+        list = true;
+    } else {
+        return nullptr;
+    }
+    if (!isNamespaceFunction(*function) || !isNameSource(*names, list)) {
+        return nullptr;
+    }
+    const auto& data = *static_cast<const NamespaceBindData*>(
+        function->constCast<ScalarFunctionExpression>().getBindData());
+    // Namespace IDs are per catalog; names resolve against the one catalog all tables share.
+    const catalog::Catalog* owner = nullptr;
+    for (const auto& [_, tableOwner] : data.owners) {
+        if (tableOwner == nullptr || tableOwner->getNamespaces() == nullptr ||
+            (owner != nullptr && owner != tableOwner)) {
+            return nullptr;
+        }
+        owner = tableOwner;
+    }
+    if (owner == nullptr) {
+        return nullptr;
+    }
+    return makeExpression(function->getChild(0), data.owners, NamespaceSet::none(), true,
+        data.clientContext, "NAMESPACE_MATCH(" + predicate->getUniqueName() + ")", false,
+        std::make_shared<const NamespaceScopeSource>(std::move(names), owner));
+}
 
 std::shared_ptr<Expression> createNamespacePredicate(const NodeOrRelExpression& entity,
     NamespaceSet scope, main::ClientContext* context, std::string uniqueName, bool assertion) {
@@ -259,6 +470,23 @@ std::shared_ptr<Expression> createNamespacePredicate(const NodeOrRelExpression& 
     }
     return makeExpression(entity.getInternalID(), owners, std::move(scope), true, context,
         std::move(uniqueName), assertion);
+}
+
+std::shared_ptr<Expression> createNamespacePredicate(const NodeOrRelExpression& entity,
+    std::shared_ptr<const NamespaceScopeSource> source, main::ClientContext* context,
+    std::string uniqueName) {
+    // Names resolve against the selected catalog, as a written selector's do. Which of them the
+    // value will name is not known yet, so the element's catalog must be the selected one.
+    const auto* selectedOwner = catalog::Catalog::Get(*context);
+    auto owners = getOwners(entity);
+    for (const auto& [_, owner] : owners) {
+        if (owner != selectedOwner) {
+            throw BinderException("Named namespace selectors require the element's owning "
+                                  "catalog to be selected.");
+        }
+    }
+    return makeExpression(entity.getInternalID(), std::move(owners), NamespaceSet::none(), true,
+        context, std::move(uniqueName), false, std::move(source));
 }
 
 std::shared_ptr<Expression> NamespaceFunction::rewriteFunc(const RewriteFunctionBindInput& input) {
@@ -313,16 +541,14 @@ std::shared_ptr<Expression> NamespaceFunction::rewriteFunc(const RewriteFunction
 
 std::optional<NamespaceSet> getNamespacePredicateScope(const Expression& predicate,
     const Expression& internalID) {
-    if (predicate.expressionType != ExpressionType::FUNCTION) {
-        return std::nullopt;
-    }
-    const auto& function = predicate.constCast<ScalarFunctionExpression>();
-    if (function.getFunction().name != "NAMESPACE_MATCH" ||
-        function.getChild(0)->getUniqueName() != internalID.getUniqueName()) {
-        return std::nullopt;
-    }
-    const auto* data = static_cast<const NamespaceBindData*>(function.getBindData());
-    return data->assertion ? std::nullopt : std::optional{data->scope};
+    const auto* data = getMatchData(predicate, internalID);
+    return data && !data->source ? std::optional{data->scope} : std::nullopt;
+}
+
+std::shared_ptr<const NamespaceScopeSource> getNamespacePredicateSource(const Expression& predicate,
+    const Expression& internalID) {
+    const auto* data = getMatchData(predicate, internalID);
+    return data ? data->source : nullptr;
 }
 
 std::optional<double> getNamespacePredicateSelectivity(const Expression& predicate) {
@@ -334,7 +560,8 @@ std::optional<double> getNamespacePredicateSelectivity(const Expression& predica
         return std::nullopt;
     }
     const auto& data = *static_cast<const NamespaceBindData*>(expression.getBindData());
-    if (data.assertion) {
+    // A scope resolved at execution has no value to estimate by when the plan is built.
+    if (data.assertion || data.source) {
         return std::nullopt;
     }
     if (data.estimatedSelectivity) {

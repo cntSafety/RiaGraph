@@ -301,9 +301,12 @@ std::unique_ptr<ColumnReader> ParquetReader::createReaderRecursive(uint64_t dept
                 throw CopyException{"MAP_KEY_VALUE needs to be repeated"};
             }
             // LCOV_EXCL_STOP
-            auto structType = LogicalType::STRUCT(std::move(structFields));
-            resultType = LogicalType(LogicalTypeID::MAP,
-                std::make_unique<ListTypeInfo>(std::move(structType)));
+            // A MAP's entry struct is internal: its fields are KEY and VALUE (LogicalType::MAP),
+            // whatever the file calls them (key and value in the Parquet spec). Keeping the
+            // file's names gave this MAP another type than every other MAP once STRUCT field
+            // names compare case-sensitively (cntSafety/RiaGraph#218).
+            resultType = LogicalType::MAP(structFields[0].getType().copy(),
+                structFields[1].getType().copy());
 
             auto structReader = std::make_unique<StructColumnReader>(*this,
                 ListType::getChildType(resultType).copy(), sEle, thisIdx, maxDefine - 1,

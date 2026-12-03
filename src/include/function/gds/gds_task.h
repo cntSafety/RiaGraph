@@ -19,6 +19,10 @@ struct FrontierTaskInfo {
     common::ExtendDirection direction;
     EdgeCompute& edgeCompute;
     std::vector<std::string> propertiesToScan;
+    // Skip the edges whose neighbour is the bound node itself. Set on the BWD half of an
+    // undirected recursive join: its FWD half has traversed every self-loop already, and a
+    // self-loop is one relationship, so it must not be traversed once per direction (#188).
+    bool skipSelfLoops = false;
 
     FrontierTaskInfo(common::table_id_t srcTableID, common::table_id_t dstTableID,
         catalog::TableCatalogEntry* relGroupEntry, graph::Graph* graph,
@@ -30,7 +34,8 @@ struct FrontierTaskInfo {
     FrontierTaskInfo(const FrontierTaskInfo& other)
         : srcTableID{other.srcTableID}, dstTableID{other.dstTableID},
           relGroupEntry{other.relGroupEntry}, graph{other.graph}, direction{other.direction},
-          edgeCompute{other.edgeCompute}, propertiesToScan{other.propertiesToScan} {}
+          edgeCompute{other.edgeCompute}, propertiesToScan{other.propertiesToScan},
+          skipSelfLoops{other.skipSelfLoops} {}
 
     common::table_id_t getBoundTableID() const;
     common::table_id_t getNbrTableID() const;

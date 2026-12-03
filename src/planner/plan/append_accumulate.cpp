@@ -27,16 +27,24 @@ void Planner::appendAccumulate(const expression_vector& flatExprs, LogicalPlan& 
     appendAccumulate(AccumulateType::REGULAR, flatExprs, nullptr /* mark */, plan);
 }
 
-void Planner::appendAccumulate(AccumulateType accumulateType, const expression_vector& flatExprs,
-    std::shared_ptr<Expression> mark, LogicalPlan& plan) {
-    // A materialized table holds its rows only through their columns: an input with nothing in
-    // scope is materialized as no column, so the table keeps no row and everything above the
-    // accumulate runs zero times instead of once per input row. WITH 5 AS x CREATE (:T {id: x})
-    // created nothing that way -- the binder drops the constant from the WITH projection, so the
-    // write's input is a bare dummy scan. Give such rows a column to be counted by.
+void Planner::appendPlaceholderIfScopeIsEmpty(LogicalPlan& plan) {
+    // A materialized table (a ResultCollector under an accumulate or a cross product's build side)
+    // holds its rows only through their columns: an input with nothing in scope is materialized as
+    // no column, so the table keeps no row and everything reading it runs zero times instead of
+    // once per input row. A plan prefix has nothing in scope when it starts with a dummy scan and
+    // adds no column: WITH 5 AS x (the binder drops the constant from the WITH projection), a
+    // passing ASSERT at the start of a statement. WITH 5 AS x CREATE (:T {id: x}) created nothing
+    // (#203), and ASSERT true MATCH (n) RETURN count(*) returned 0 (#233). Give such rows a column
+    // to be counted by; a projection turns the rows of the groups it leaves out of scope into its
+    // multiplicity, so the column carries exactly the input's rows.
     if (plan.getSchema()->getExpressionsInScope().empty()) {
         appendProjection(expression_vector{LogicalDummyScan::getDummyExpression()}, plan);
     }
+}
+
+void Planner::appendAccumulate(AccumulateType accumulateType, const expression_vector& flatExprs,
+    std::shared_ptr<Expression> mark, LogicalPlan& plan) {
+    appendPlaceholderIfScopeIsEmpty(plan);
     auto op =
         make_shared<LogicalAccumulate>(accumulateType, flatExprs, mark, plan.getLastOperator());
     appendFlattens(op->getGroupPositionsToFlatten(), plan);

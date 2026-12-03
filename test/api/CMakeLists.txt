@@ -3,6 +3,7 @@ add_riag_api_test(api_test
         file_search_path_test.cpp
         partition_routing_test.cpp
         system_config_test.cpp
+        art_index_stale_entries_test.cpp
         arrow_test.cpp
         arrow_node_table_test.cpp
         arrow_rel_table_test.cpp

@@ -1315,8 +1315,12 @@ TEST_F(OptimizerTest, RemoveUnnecessaryOrderByBeforeCountStar) {
         hasOperatorType(plan1->getLastOperator().get(), planner::LogicalOperatorType::ORDER_BY))
         << "ORDER BY should be removed before COUNT(*) aggregate";
 
-    // Note: Cypher requires ORDER BY in WITH to be followed by SKIP/LIMIT,
-    // so we can only test the common case with LIMIT here.
+    // Without a LIMIT the ORDER BY decides nothing for COUNT(*) either (#222).
+    auto q2 = "MATCH (n:person) WITH n ORDER BY n.ID RETURN count(*)";
+    auto plan2 = getRoot(q2);
+    ASSERT_FALSE(
+        hasOperatorType(plan2->getLastOperator().get(), planner::LogicalOperatorType::ORDER_BY))
+        << "ORDER BY should be removed before COUNT(*) aggregate";
 
     // Sanity check: ORDER BY before COUNT(*) with GROUP BY should be kept
     // (the order influences which rows are grouped; the optimizer should not
@@ -1335,7 +1339,13 @@ TEST_F(OptimizerTest, KeepOrderByBeforeLimitForValueAggregates) {
              "MATCH (n:person) WITH n ORDER BY n.ID DESC LIMIT 3 RETURN count(n.age)",
              "MATCH (n:person) WITH n ORDER BY n.ID DESC LIMIT 3 RETURN collect(n.ID)",
              "MATCH (n:person) WITH n ORDER BY n.ID DESC LIMIT 3 WITH n WHERE n.age > 30 "
-             "RETURN count(*)"}) {
+             "RETURN count(*)",
+             // Without a LIMIT, collect() still returns the rows in their order (#222).
+             "MATCH (n:person) WITH n ORDER BY n.ID DESC RETURN collect(n.ID)",
+             "MATCH (n:person) WITH n ORDER BY n.ID DESC WITH n WHERE n.age > 30 "
+             "RETURN collect(n.ID)",
+             "MATCH (n:person) WITH DISTINCT n.age AS a ORDER BY a RETURN collect(a)",
+             "MATCH (n:person) WITH n ORDER BY n.ID DESC RETURN n.ID"}) {
         auto plan = getRoot(query);
         ASSERT_TRUE(
             hasOperatorType(plan->getLastOperator().get(), planner::LogicalOperatorType::ORDER_BY))

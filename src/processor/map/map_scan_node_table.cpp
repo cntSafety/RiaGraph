@@ -3,6 +3,7 @@
 #include "binder/expression_binder.h"
 #include "catalog/catalog.h"
 #include "common/mask.h"
+#include "function/schema/namespace_functions.h"
 #include "main/attached_database.h"
 #include "main/database_manager.h"
 #include "planner/operator/scan/logical_scan_node_table.h"
@@ -132,6 +133,7 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapScanNodeTable(
             }
         }
         tableInfo.namespaceScope = namespaceScope;
+        tableInfo.namespaceScopeSources = scan.namespaceScopeSources;
         tableInfos.push_back(std::move(tableInfo));
         // Build sharedState
         auto semiMask = SemiMaskUtil::createMask(table->getNumTotalRows(transaction));
@@ -147,6 +149,9 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapScanNodeTable(
             for (auto id : scan.namespaceScope.getIDs()) {
                 alias += " " + std::to_string(id);
             }
+        }
+        for (const auto& source : scan.namespaceScopeSources) {
+            alias += ", namespace names: " + source->toString();
         }
         auto printInfo =
             std::make_unique<ScanNodeTablePrintInfo>(tableNames, alias, scan.getProperties());

@@ -28,8 +28,7 @@ std::unique_ptr<Statement> Transformer::transformCopyFrom(CypherParser::IC_CopyF
     auto tableName = transformSchemaName(*ctx.oC_SchemaName());
     auto copyFrom = std::make_unique<CopyFrom>(std::move(source), std::move(tableName));
     if (ctx.iC_NamespaceScope()) {
-        copyFrom->namespaceSelector =
-            transformNamespaceList(*ctx.iC_NamespaceScope()->iC_NamespaceList());
+        copyFrom->namespaceSelector = transformNamespaceScope(*ctx.iC_NamespaceScope());
     }
     CopyFromColumnInfo info;
     info.inputColumnOrder = ctx.iC_ColumnNames();

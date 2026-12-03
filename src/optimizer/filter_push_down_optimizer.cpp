@@ -93,9 +93,34 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitFilterReplace(
         }
         // Ignore if literal is True.
     } else {
-        predicateSet.addPredicate(predicate);
+        addFilterPredicate(predicate, *filter.getChild(0)->getSchema());
     }
     return visitOperator(filter.getChild(0));
+}
+
+// namespace(x) = $p and namespace(x) IN $list compare the names a parameter holds at execution.
+// As a filter conjunct, where NULL drops a row as FALSE does, each keeps exactly the rows of a
+// NAMESPACE_MATCH predicate whose scope is resolved when the plan runs. That form is what an
+// inline selector binds to: it filters by numeric ID and lets the node scan prune by it.
+void FilterPushDownOptimizer::addFilterPredicate(const std::shared_ptr<Expression>& predicate,
+    const Schema& inputSchema) {
+    auto conjuncts = predicate->splitOnAND();
+    auto rewritten = false;
+    for (auto& conjunct : conjuncts) {
+        auto match = function::rewriteNamespaceComparison(conjunct);
+        // x may be out of scope where only namespace(x) was projected, e.g. by a WITH.
+        if (match != nullptr && inputSchema.evaluable(*match)) {
+            conjunct = std::move(match);
+            rewritten = true;
+        }
+    }
+    if (!rewritten) {
+        predicateSet.addPredicate(predicate);
+        return;
+    }
+    for (auto& conjunct : conjuncts) {
+        predicateSet.addPredicate(std::move(conjunct));
+    }
 }
 
 std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitCrossProductReplace(
@@ -214,8 +239,12 @@ static bool isNodeProperty(const Expression& expression, const Expression& nodeI
     return property.getVariableName() == nodeID.constCast<PropertyExpression>().getVariableName();
 }
 
+// Finds an equality comparison that an ART secondary index can answer. Unlike the primary-key
+// comparison, it stays in the predicate set and is applied again to the rows the index returns:
+// the index keeps a row's entries for the values older snapshots still see, so it returns a
+// superset of the matching rows (see ArtPrimaryKeyIndex::update).
 static std::optional<std::pair<std::shared_ptr<Expression>, std::string>>
-popSecondaryARTEqualityComparison(PredicateSet& predicateSet, const Expression& nodeID,
+getSecondaryARTEqualityComparison(const PredicateSet& predicateSet, const Expression& nodeID,
     table_id_t tableID, main::ClientContext* context, const std::string& dbName = {}) {
     auto [cat, sm] = main::DatabaseManager::resolveTableStorage(*context, tableID, dbName);
     auto transaction = transaction::Transaction::Get(*context);
@@ -253,7 +282,6 @@ popSecondaryARTEqualityComparison(PredicateSet& predicateSet, const Expression& 
             if (!index.has_value() || index.value()->isPrimary()) {
                 continue;
             }
-            predicateSet.equalityPredicates.erase(predicateSet.equalityPredicates.begin() + i);
             return std::make_pair(rhs, indexEntry->getIndexName());
         }
     }
@@ -269,6 +297,8 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitScanNodeTableRepl
     for (const auto& predicate : predicateSet.nonEqualityPredicates) {
         if (auto scope = function::getNamespacePredicateScope(*predicate, *nodeID)) {
             scan.namespaceScope = scan.namespaceScope.intersect(*scope);
+        } else if (auto source = function::getNamespacePredicateSource(*predicate, *nodeID)) {
+            scan.namespaceScopeSources.push_back(std::move(source));
         }
     }
     // Apply column predicates.
@@ -327,7 +357,7 @@ std::shared_ptr<LogicalOperator> FilterPushDownOptimizer::visitScanNodeTableRepl
         auto dbIt = dbMap.find(tableIDs[0]);
         auto dbName = dbIt != dbMap.end() ? dbIt->second : std::string{};
         auto secondaryIndexComparison =
-            popSecondaryARTEqualityComparison(predicateSet, *nodeID, tableIDs[0], context, dbName);
+            getSecondaryARTEqualityComparison(predicateSet, *nodeID, tableIDs[0], context, dbName);
         if (secondaryIndexComparison.has_value()) {
             scan.setScanType(LogicalScanNodeTableType::SECONDARY_INDEX_SCAN);
             scan.setExtraInfo(std::make_unique<SecondaryIndexScanInfo>(

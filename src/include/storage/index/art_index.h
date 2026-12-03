@@ -4,6 +4,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 #include "common/type_utils.h"
@@ -99,9 +100,17 @@ public:
         bool upperInclusive, common::idx_t maxResults, std::vector<common::offset_t>& results,
         visible_func isVisible) override;
     void discardPrimaryKey(common::ValueVector* keyVector, common::offset_t firstOffset) override;
+    // Secondary index only. An update adds an entry for the new value and keeps the old ones
+    // for the snapshots that predate it, a DELETE keeps the row's entries for the snapshots that
+    // still see it. Once no snapshot needs them, NodeTable passes each such row with the key it
+    // holds now (an empty key if none, e.g. the row is deleted or NULL), and every other entry of
+    // those rows is erased.
+    void removeStaleEntries(const std::unordered_map<common::offset_t, ArtKey>& liveKeys);
+    // The same for a caller that knows which entries are the old ones: erases each (key, row)
+    // of the list that the index holds, at the cost of one descent per entry.
+    void eraseEntries(const std::vector<std::pair<ArtKey, common::offset_t>>& entries);
 
     void checkpoint(main::ClientContext*, PageAllocator&, ShadowFile&) override;
-    void rollbackCheckpoint() override;
     void serialize(common::Serializer& ser) const override;
     void reclaimStorage(PageAllocator& pageAllocator) const override;
     std::vector<IndexStorageEntry> getStorageEntries() const override;
@@ -187,6 +196,8 @@ private:
     static void eraseOffsetFromLeaf(Node& node, common::offset_t offset);
     static void resetNodePayload(Node& node);
     bool eraseOffsetInternal(Node& node, common::offset_t offset);
+    bool removeStaleEntriesInternal(Node& node, std::vector<uint8_t>& key,
+        const std::unordered_map<common::offset_t, ArtKey>& liveKeys);
     Node* allocateNode();
     void recordKindChange(Node& node, Node::Kind newKind);
     void collectRange(const Node& node, std::vector<uint8_t>& key, const ArtKey* lowerBound,
@@ -210,9 +221,6 @@ private:
     PageRange diskTreePageRange;
     uint64_t diskTreeSize = 0;
     bool diskBacked = false;
-    PageRange checkpointRollbackTreePageRange;
-    uint64_t checkpointRollbackTreeSize = 0;
-    bool hasCheckpointRollbackState = false;
     mutable std::mutex mutex;
 };
 

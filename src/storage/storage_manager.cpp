@@ -370,42 +370,74 @@ void StorageManager::reclaimDroppedIndexes() {
     }
 }
 
+namespace {
+// Whether the catalog no longer holds the table this storage belongs to.
+bool isDroppedTable(const Catalog& catalog, table_id_t tableID, const Table& table) {
+    switch (table.getTableType()) {
+    case TableType::NODE: {
+        return !catalog.containsTable(&DUMMY_CHECKPOINT_TRANSACTION, tableID, true);
+    }
+    case TableType::REL: {
+        auto& relTable = table.cast<RelTable>();
+        auto relGroupID = relTable.getRelGroupID();
+        if (!catalog.containsTable(&DUMMY_CHECKPOINT_TRANSACTION, relGroupID, true)) {
+            return true;
+        }
+        auto relGroupEntry =
+            catalog.getTableCatalogEntry(&DUMMY_CHECKPOINT_TRANSACTION, relGroupID);
+        return !relGroupEntry->cast<RelGroupCatalogEntry>().getRelEntryInfo(
+            relTable.getFromNodeTableID(), relTable.getToNodeTableID());
+    }
+    default: {
+        return false;
+    }
+    }
+}
+
+// Records the page ranges a table would free instead of freeing them.
+class PageRangeCollector final : public PageAllocator {
+public:
+    explicit PageRangeCollector(FileHandle* fileHandle) : PageAllocator(fileHandle) {}
+
+    PageRange allocatePageRange(page_idx_t) override { UNREACHABLE_CODE; }
+    void freePageRange(PageRange block) override {
+        if (block.numPages > 0) {
+            ranges.push_back(block);
+        }
+    }
+    bool revokeFreedPageRange(PageRange) override { UNREACHABLE_CODE; }
+
+    std::vector<PageRange> ranges;
+};
+} // namespace
+
 void StorageManager::reclaimDroppedTables(const Catalog& catalog) {
     std::unique_lock lck{mtx};
     std::vector<table_id_t> droppedTables;
     for (const auto& [tableID, table] : tables) {
-        switch (table->getTableType()) {
-        case TableType::NODE: {
-            if (!catalog.containsTable(&DUMMY_CHECKPOINT_TRANSACTION, tableID, true)) {
-                table->reclaimStorage(*dataFH->getPageManager());
-                droppedTables.push_back(tableID);
-            }
-        } break;
-        case TableType::REL: {
-            auto& relTable = table->cast<RelTable>();
-            auto relGroupID = relTable.getRelGroupID();
-            if (!catalog.containsTable(&DUMMY_CHECKPOINT_TRANSACTION, relGroupID, true)) {
-                table->reclaimStorage(*dataFH->getPageManager());
-                droppedTables.push_back(tableID);
-            } else {
-                auto relGroupEntry =
-                    catalog.getTableCatalogEntry(&DUMMY_CHECKPOINT_TRANSACTION, relGroupID);
-                if (!relGroupEntry->cast<RelGroupCatalogEntry>().getRelEntryInfo(
-                        relTable.getFromNodeTableID(), relTable.getToNodeTableID())) {
-                    table->reclaimStorage(*dataFH->getPageManager());
-                    droppedTables.push_back(tableID);
-                }
-            }
-        }
-        default: {
-            // DO NOTHING.
-        }
+        if (isDroppedTable(catalog, tableID, *table)) {
+            table->reclaimStorage(*dataFH->getPageManager());
+            droppedTables.push_back(tableID);
         }
     }
     for (auto tableID : droppedTables) {
         tables.erase(tableID);
         clearCachedPlannerTableStats(tableID);
     }
+    // Their pages are free for real now, so no checkpoint has to write them out as free on
+    // behalf of a table that is still held.
+    dataFH->getPageManager()->setDeferredFreePageRanges({});
+}
+
+void StorageManager::deferDroppedTablePages(const Catalog& catalog) {
+    std::shared_lock lck{mtx};
+    PageRangeCollector collector{dataFH};
+    for (const auto& [tableID, table] : tables) {
+        if (isDroppedTable(catalog, tableID, *table)) {
+            table->reclaimStorage(collector);
+        }
+    }
+    dataFH->getPageManager()->setDeferredFreePageRanges(std::move(collector.ranges));
 }
 
 bool StorageManager::checkpoint(main::ClientContext* context, const Catalog& catalog,
@@ -518,9 +550,13 @@ bool StorageManager::checkpoint(main::ClientContext* context, const Catalog& cat
     // A reader that began before the checkpoint may still see a table dropped since: its
     // snapshot catalog still binds the table, and its scans read this storage. Keep dropped
     // tables until a checkpoint that no such reader overlaps; nothing serialized references them,
-    // so a later checkpoint reclaims them the same way.
+    // so a later checkpoint reclaims them the same way. This checkpoint's image must still list
+    // their pages as free: it is the last durable state that could, and after a crash nothing
+    // else would ever find them again.
     if (openStartTSs.empty()) {
         reclaimDroppedTables(catalog);
+    } else {
+        deferDroppedTablePages(catalog);
     }
     // See the other overload: registry sweeps are main-storage-manager only.
     if (this == context->getDatabase()->getStorageManager()) {
@@ -564,14 +600,15 @@ void StorageManager::rollbackCheckpoint(const Catalog& catalog, main::ClientCont
             auto* childSM =
                 PartitionStorageRegistry::Get(context)->tryGet(tableEntry->getTableID());
             if (childSM != nullptr && childSM->containsTable(tableEntry->getTableID())) {
+                // Its frees stand as the main file's do: the child's shadow file and rewritten
+                // chunks survive the failure, and its header ranges are handed back by
+                // Checkpointer::rollbackHeaderPageRanges.
                 childSM->getTable(tableEntry->getTableID())->rollbackCheckpoint();
-                childSM->getDataFH()->getPageManager()->rollbackCheckpoint();
             }
             continue;
         }
         tables.at(tableEntry->getTableID())->rollbackCheckpoint();
     }
-    dataFH->getPageManager()->rollbackCheckpoint();
 }
 
 std::optional<std::reference_wrapper<const IndexType>> StorageManager::getIndexType(

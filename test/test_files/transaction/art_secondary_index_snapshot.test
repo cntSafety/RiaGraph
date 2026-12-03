@@ -1,0 +1,400 @@
+-DATASET CSV empty
+--
+
+# A SET or DELETE of a row indexed by an ART index on a non-key column must not show through the
+# index to a transaction whose snapshot predates it (#180): that reader still finds the row by its
+# old value, does not find it by the new one, and finds a row deleted after its snapshot. The
+# writer sees its own changes. Every lookup by the index is compared with a scan that cannot use
+# it (`to_string(f.v) = '11'`).
+
+-DEFINE_STATEMENT_BLOCK CREATE_FOO [
+-STATEMENT CREATE NODE TABLE foo(id INT64, v INT64, PRIMARY KEY (id));
+---- ok
+-STATEMENT CREATE ART INDEX foo_v FOR (f:foo) ON (f.v);
+---- ok
+-STATEMENT CREATE (:foo {id: 1, v: 11}), (:foo {id: 2, v: 22});
+---- ok
+]
+
+-CASE SetIsInvisibleToOlderSnapshot
+-INSERT_STATEMENT_BLOCK CREATE_FOO
+-CREATE_CONNECTION conn_reader
+-STATEMENT [conn_reader] BEGIN TRANSACTION READ ONLY;
+---- ok
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 11 RETURN f.id, f.v;
+---- 1
+1|11
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (f:foo {id: 1}) SET f.v = 12;
+---- ok
+-STATEMENT MATCH (f:foo) WHERE f.v = 12 RETURN f.id, f.v;
+---- 1
+1|12
+-STATEMENT MATCH (f:foo) WHERE f.v = 11 RETURN f.id, f.v;
+---- 0
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 11 RETURN f.id, f.v;
+---- 1
+1|11
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE to_string(f.v) = '11' RETURN f.id, f.v;
+---- 1
+1|11
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 12 RETURN f.id, f.v;
+---- 0
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE to_string(f.v) = '12' RETURN f.id, f.v;
+---- 0
+-STATEMENT COMMIT;
+---- ok
+# The reader keeps its snapshot after the commit, also when the next write ends while it is open.
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 11 RETURN f.id, f.v;
+---- 1
+1|11
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 12 RETURN f.id, f.v;
+---- 0
+-STATEMENT MATCH (f:foo {id: 2}) SET f.v = 23;
+---- ok
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 11 RETURN f.id, f.v;
+---- 1
+1|11
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 22 RETURN f.id, f.v;
+---- 1
+2|22
+-STATEMENT MATCH (f:foo) WHERE f.v = 11 RETURN f.id, f.v;
+---- 0
+-STATEMENT MATCH (f:foo) WHERE f.v = 12 RETURN f.id, f.v;
+---- 1
+1|12
+-STATEMENT [conn_reader] COMMIT;
+---- ok
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 11 RETURN f.id;
+---- 0
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 12 RETURN f.id;
+---- 1
+1
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 23 RETURN f.id;
+---- 1
+2
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 22 RETURN f.id;
+---- 0
+-STATEMENT CHECKPOINT;
+---- ok
+-RELOADDB
+-STATEMENT MATCH (f:foo) WHERE f.v = 11 RETURN f.id;
+---- 0
+-STATEMENT MATCH (f:foo) WHERE f.v = 12 RETURN f.id, f.v;
+---- 1
+1|12
+-STATEMENT MATCH (f:foo) WHERE f.v = 23 RETURN f.id, f.v;
+---- 1
+2|23
+
+-CASE SetRolledBackWhileOlderSnapshotReads
+-INSERT_STATEMENT_BLOCK CREATE_FOO
+-CREATE_CONNECTION conn_reader
+-STATEMENT [conn_reader] BEGIN TRANSACTION READ ONLY;
+---- ok
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 11 RETURN f.id;
+---- 1
+1
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (f:foo {id: 1}) SET f.v = 12;
+---- ok
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 11 RETURN f.id, f.v;
+---- 1
+1|11
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 12 RETURN f.id, f.v;
+---- 0
+-STATEMENT ROLLBACK;
+---- ok
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 11 RETURN f.id, f.v;
+---- 1
+1|11
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 12 RETURN f.id, f.v;
+---- 0
+-STATEMENT [conn_reader] COMMIT;
+---- ok
+-STATEMENT MATCH (f:foo) WHERE f.v = 11 RETURN f.id, f.v;
+---- 1
+1|11
+-STATEMENT MATCH (f:foo) WHERE f.v = 12 RETURN f.id;
+---- 0
+-STATEMENT CHECKPOINT;
+---- ok
+-RELOADDB
+-STATEMENT MATCH (f:foo) WHERE f.v = 11 RETURN f.id, f.v;
+---- 1
+1|11
+-STATEMENT MATCH (f:foo) WHERE f.v = 12 RETURN f.id;
+---- 0
+
+-CASE DeleteIsInvisibleToOlderSnapshot
+-INSERT_STATEMENT_BLOCK CREATE_FOO
+-CREATE_CONNECTION conn_reader
+-STATEMENT [conn_reader] BEGIN TRANSACTION READ ONLY;
+---- ok
+-STATEMENT [conn_reader] MATCH (f:foo) RETURN count(*);
+---- 1
+2
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (f:foo {id: 1}) DELETE f;
+---- ok
+-STATEMENT MATCH (f:foo) WHERE f.v = 11 RETURN f.id;
+---- 0
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 11 RETURN f.id, f.v;
+---- 1
+1|11
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE to_string(f.v) = '11' RETURN f.id, f.v;
+---- 1
+1|11
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 11 RETURN f.id, f.v;
+---- 1
+1|11
+-STATEMENT MATCH (f:foo) WHERE f.v = 11 RETURN f.id;
+---- 0
+-STATEMENT [conn_reader] COMMIT;
+---- ok
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 11 RETURN f.id;
+---- 0
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 22 RETURN f.id;
+---- 1
+2
+-STATEMENT CHECKPOINT;
+---- ok
+-RELOADDB
+-STATEMENT MATCH (f:foo) WHERE f.v = 11 RETURN f.id;
+---- 0
+-STATEMENT MATCH (f:foo) WHERE f.v = 22 RETURN f.id;
+---- 1
+2
+
+-CASE DeleteRolledBackWhileOlderSnapshotReads
+-INSERT_STATEMENT_BLOCK CREATE_FOO
+-CREATE_CONNECTION conn_reader
+-STATEMENT [conn_reader] BEGIN TRANSACTION READ ONLY;
+---- ok
+-STATEMENT [conn_reader] MATCH (f:foo) RETURN count(*);
+---- 1
+2
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (f:foo {id: 1}) DELETE f;
+---- ok
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 11 RETURN f.id, f.v;
+---- 1
+1|11
+-STATEMENT ROLLBACK;
+---- ok
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 11 RETURN f.id, f.v;
+---- 1
+1|11
+-STATEMENT [conn_reader] COMMIT;
+---- ok
+-STATEMENT MATCH (f:foo) WHERE f.v = 11 RETURN f.id, f.v;
+---- 1
+1|11
+-STATEMENT CHECKPOINT;
+---- ok
+-RELOADDB
+-STATEMENT MATCH (f:foo) WHERE f.v = 11 RETURN f.id, f.v;
+---- 1
+1|11
+
+# The row goes back to a value it had while a reader that needs the first old value is open.
+-CASE SetBackToOldValueWhileOlderSnapshotReads
+-INSERT_STATEMENT_BLOCK CREATE_FOO
+-CREATE_CONNECTION conn_reader
+-CREATE_CONNECTION conn_middle
+-STATEMENT [conn_reader] BEGIN TRANSACTION READ ONLY;
+---- ok
+-STATEMENT [conn_reader] MATCH (f:foo) RETURN count(*);
+---- 1
+2
+-STATEMENT MATCH (f:foo {id: 1}) SET f.v = 12;
+---- ok
+-STATEMENT [conn_middle] BEGIN TRANSACTION READ ONLY;
+---- ok
+-STATEMENT [conn_middle] MATCH (f:foo) RETURN count(*);
+---- 1
+2
+-STATEMENT MATCH (f:foo {id: 1}) SET f.v = 11;
+---- ok
+-STATEMENT MATCH (f:foo {id: 1}) SET f.v = 13;
+---- ok
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 11 RETURN f.id, f.v;
+---- 1
+1|11
+-STATEMENT [conn_middle] MATCH (f:foo) WHERE f.v = 12 RETURN f.id, f.v;
+---- 1
+1|12
+-STATEMENT [conn_middle] MATCH (f:foo) WHERE f.v = 11 RETURN f.id;
+---- 0
+-STATEMENT [conn_reader] COMMIT;
+---- ok
+-STATEMENT MATCH (f:foo {id: 2}) SET f.v = 24;
+---- ok
+-STATEMENT [conn_middle] MATCH (f:foo) WHERE f.v = 12 RETURN f.id, f.v;
+---- 1
+1|12
+-STATEMENT [conn_middle] COMMIT;
+---- ok
+-STATEMENT MATCH (f:foo {id: 2}) SET f.v = 25;
+---- ok
+-STATEMENT MATCH (f:foo) WHERE f.v = 13 RETURN f.id, f.v;
+---- 1
+1|13
+-STATEMENT MATCH (f:foo) WHERE f.v = 11 OR f.v = 12 RETURN f.id;
+---- 0
+-STATEMENT MATCH (f:foo) WHERE f.v = 11 RETURN f.id;
+---- 0
+-STATEMENT MATCH (f:foo) WHERE f.v = 12 RETURN f.id;
+---- 0
+-STATEMENT MATCH (f:foo) WHERE f.v = 25 RETURN f.id, f.v;
+---- 1
+2|25
+
+# Rows created in the writing transaction get their entries at its commit. Until then the writer
+# finds them, and nobody else does.
+-CASE RowsCreatedInTheTransaction
+-INSERT_STATEMENT_BLOCK CREATE_FOO
+-CREATE_CONNECTION conn_reader
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT CREATE (:foo {id: 3, v: 33}), (:foo {id: 4, v: 11});
+---- ok
+-STATEMENT MATCH (f:foo) WHERE f.v = 33 RETURN f.id, f.v;
+---- 1
+3|33
+-STATEMENT MATCH (f:foo) WHERE f.v = 11 RETURN f.id, f.v;
+---- 2
+1|11
+4|11
+-STATEMENT MATCH (f:foo {id: 3}) SET f.v = 34;
+---- ok
+-STATEMENT MATCH (f:foo) WHERE f.v = 34 RETURN f.id, f.v;
+---- 1
+3|34
+-STATEMENT MATCH (f:foo) WHERE f.v = 33 RETURN f.id;
+---- 0
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 34 RETURN f.id;
+---- 0
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 11 RETURN f.id;
+---- 1
+1
+-STATEMENT MATCH (f:foo {id: 4}) DELETE f;
+---- ok
+-STATEMENT MATCH (f:foo) WHERE f.v = 11 RETURN f.id;
+---- 1
+1
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 34 RETURN f.id, f.v;
+---- 1
+3|34
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 33 RETURN f.id;
+---- 0
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 11 RETURN f.id;
+---- 1
+1
+-STATEMENT CHECKPOINT;
+---- ok
+-RELOADDB
+-STATEMENT MATCH (f:foo) WHERE f.v = 34 RETURN f.id, f.v;
+---- 1
+3|34
+-STATEMENT MATCH (f:foo) WHERE f.v = 11 RETURN f.id;
+---- 1
+1
+
+# A rolled-back SET of a row whose old entry a reader still needs must leave that entry alone.
+-CASE RollbackKeepsEntriesOlderSnapshotsNeed
+-INSERT_STATEMENT_BLOCK CREATE_FOO
+-CREATE_CONNECTION conn_reader
+-STATEMENT [conn_reader] BEGIN TRANSACTION READ ONLY;
+---- ok
+-STATEMENT [conn_reader] MATCH (f:foo) RETURN count(*);
+---- 1
+2
+-STATEMENT MATCH (f:foo {id: 1}) SET f.v = 12;
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (f:foo {id: 1}) SET f.v = 13;
+---- ok
+-STATEMENT ROLLBACK;
+---- ok
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 11 RETURN f.id, f.v;
+---- 1
+1|11
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 12 RETURN f.id;
+---- 0
+-STATEMENT [conn_reader] MATCH (f:foo) WHERE f.v = 13 RETURN f.id;
+---- 0
+-STATEMENT MATCH (f:foo) WHERE f.v = 12 RETURN f.id, f.v;
+---- 1
+1|12
+-STATEMENT MATCH (f:foo) WHERE f.v = 13 RETURN f.id;
+---- 0
+-STATEMENT [conn_reader] COMMIT;
+---- ok
+-STATEMENT MATCH (f:foo {id: 2}) SET f.v = 23;
+---- ok
+-STATEMENT MATCH (f:foo) WHERE f.v = 12 RETURN f.id, f.v;
+---- 1
+1|12
+-STATEMENT MATCH (f:foo) WHERE f.v = 11 RETURN f.id;
+---- 0
+
+# Two open writers. When the first one commits, the row the second one changed is due for
+# cleanup from an earlier commit, but the entry the second one added for its uncommitted value
+# must stay.
+-CASE ConcurrentWriterKeepsItsEntry
+-STATEMENT CALL debug_enable_multi_writes=true;
+---- ok
+-INSERT_STATEMENT_BLOCK CREATE_FOO
+-CREATE_CONNECTION conn_reader
+-CREATE_CONNECTION conn2
+-STATEMENT [conn_reader] BEGIN TRANSACTION READ ONLY;
+---- ok
+-STATEMENT [conn_reader] MATCH (f:foo) RETURN count(*);
+---- 1
+2
+-STATEMENT MATCH (f:foo {id: 2}) SET f.v = 21;
+---- ok
+-STATEMENT [conn_reader] COMMIT;
+---- ok
+-STATEMENT [conn2] BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn2] MATCH (f:foo {id: 2}) SET f.v = 23;
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (f:foo {id: 1}) SET f.v = 12;
+---- ok
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT [conn2] MATCH (f:foo) WHERE f.v = 23 RETURN f.id, f.v;
+---- 1
+2|23
+-STATEMENT [conn2] MATCH (f:foo) WHERE f.v = 21 RETURN f.id;
+---- 0
+-STATEMENT [conn2] MATCH (f:foo) WHERE f.v = 12 RETURN f.id;
+---- 0
+-STATEMENT MATCH (f:foo) WHERE f.v = 21 RETURN f.id, f.v;
+---- 1
+2|21
+-STATEMENT [conn2] COMMIT;
+---- ok
+-STATEMENT MATCH (f:foo) WHERE f.v = 12 RETURN f.id, f.v;
+---- 1
+1|12
+-STATEMENT MATCH (f:foo) WHERE f.v = 23 RETURN f.id, f.v;
+---- 1
+2|23
+-STATEMENT MATCH (f:foo) WHERE f.v = 11 OR f.v = 21 OR f.v = 22 RETURN f.id;
+---- 0
+-STATEMENT MATCH (f:foo) WHERE f.v = 21 RETURN f.id;
+---- 0

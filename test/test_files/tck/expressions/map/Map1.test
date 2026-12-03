@@ -48,19 +48,14 @@ Mats
 
 
 -STATEMENT WITH {name: 'Mats', Name: 'Pontus'} AS map
-           RETURN map.nAMe AS result;
-## Outcome: the result should be, in any order:
----- 1
-Mats
-
--CASE Scenario4_error
--SKIP
--STATEMENT WITH {name: 'Mats', Name: 'Pontus'} AS map
            RETURN map.Name AS result;
 ## Outcome: the result should be, in any order:
 ---- 1
 Pontus
 
+# A key the map does not have is null in openCypher; RiaGraph raises a binder error instead.
+-CASE Scenario4_error
+-SKIP
 -STATEMENT WITH {name: 'Mats', Name: 'Pontus'} AS map
            RETURN map.nAMe AS result;
 ## Outcome: the result should be, in any order:

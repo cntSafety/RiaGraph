@@ -171,3 +171,43 @@ Binder exception: TYPEOF does not support lambda input.
 -STATEMENT RETURN list_transform(list_transform([1,2], x->x+1), y->y*2);
 ---- 1
 [4,6]
+
+# A lambda or list predicate variable is local to its body and hides a variable of the same name
+# of the enclosing scope there; after the lambda the name is the outer variable again, as in Neo4j
+# (cntSafety/RiaGraph#333).
+-CASE LambdaVariableShadowsOuterVariable
+-LOG Quantifiers
+-STATEMENT WITH 10 AS x RETURN all(x IN [1, 2] WHERE x > 0), x
+---- 1
+True|10
+-STATEMENT UNWIND [10] AS x RETURN any(x IN [1, 2] WHERE x = 2), none(x IN [1, 2] WHERE x = 10), single(x IN [1, 2] WHERE x = 1)
+---- 1
+True|True|True
+-STATEMENT WITH 10 AS x WHERE any(x IN [1, 2] WHERE x = 2) RETURN x
+---- 1
+10
+-LOG ListLambdaFunctions
+-STATEMENT UNWIND [10] AS x RETURN list_transform([1, 2], x -> x + 1), list_filter([1, 2], x -> x > 1), list_reduce([1, 2], (x, y) -> x + y), x + 1
+---- 1
+[2,3]|[2]|3|11
+-STATEMENT WITH 10 AS x, 5 AS y RETURN list_reduce([1, 2, 3], (x, y) -> x + y), x, y
+---- 1
+6|10|5
+-STATEMENT MATCH (x:person) WHERE x.ID = 0 RETURN x.fName, list_transform([1, 2], x -> x + 1)
+---- 1
+Alice|[2,3]
+-LOG NestedLambdasReuseANames
+-STATEMENT WITH 10 AS x RETURN list_transform([[1, 2], [3]], x -> list_transform(x, x -> x * 2)), x
+---- 1
+[[2,4],[6]]|10
+-LOG OuterVariableOfAnotherName
+-STATEMENT WITH 10 AS y, 1 AS x RETURN list_transform([1, 2], x -> x + y)
+---- 1
+[11,12]
+-LOG VariablesOfOneLambdaDiffer
+-STATEMENT RETURN list_reduce([1, 2], (x, x) -> x)
+---- error
+Binder exception: Variable x already exists.
+-STATEMENT RETURN list_reduce([1, 2], (x, X) -> x)
+---- error
+Binder exception: Variable X already exists.

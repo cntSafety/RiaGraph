@@ -1,5 +1,7 @@
 #include "parser/expression/parsed_expression_visitor.h"
 
+#include <algorithm>
+
 #include "catalog/catalog.h"
 #include "catalog/catalog_entry/function_catalog_entry.h"
 #include "common/exception/not_implemented.h"
@@ -7,7 +9,9 @@
 #include "parser/expression/parsed_function_expression.h"
 #include "parser/expression/parsed_lambda_expression.h"
 #include "parser/expression/parsed_subquery_expression.h"
+#include "parser/expression/parsed_variable_expression.h"
 #include "transaction/transaction.h"
+#include <format>
 
 using namespace riag::common;
 using namespace riag::catalog;
@@ -99,7 +103,17 @@ void ParsedExpressionVisitor::visitChildren(const ParsedExpression& expr) {
         // be visited explicitly. Otherwise parameter expressions (or any other nested parsed
         // expressions) inside e.g. "WHERE p.id IN $posts" of a COUNT subquery are invisible to
         // visitors like ParsedParamExprCollector.
+        // The same holds for the expressions in its patterns: the property values of a node or
+        // relationship, and the predicate and projections of a recursive relationship.
         auto& subquery = expr.constCast<ParsedSubqueryExpression>();
+        for (auto& element : subquery.getPatternElements()) {
+            visitNodePattern(*element.getFirstNodePattern());
+            for (auto i = 0u; i < element.getNumPatternElementChains(); ++i) {
+                auto chain = element.getPatternElementChain(i);
+                visitRelPattern(*chain->getRelPattern());
+                visitNodePattern(*chain->getNodePattern());
+            }
+        }
         if (subquery.hasWhereClause()) {
             visit(subquery.getWhereClause());
         }
@@ -115,13 +129,44 @@ void ParsedExpressionVisitor::visitChildren(const ParsedExpression& expr) {
     }
 }
 
+void ParsedExpressionVisitor::visitNodePattern(const NodePattern& pattern) {
+    for (auto& [_, value] : pattern.getPropertyKeyVals()) {
+        visit(value.get());
+    }
+}
+
+void ParsedExpressionVisitor::visitRelPattern(const RelPattern& pattern) {
+    visitNodePattern(pattern);
+    auto recursiveInfo = pattern.getRecursiveInfo();
+    if (recursiveInfo->whereExpression != nullptr) {
+        visit(recursiveInfo->whereExpression.get());
+    }
+    for (auto& projection : recursiveInfo->relProjectionList) {
+        visit(projection.get());
+    }
+    for (auto& projection : recursiveInfo->nodeProjectionList) {
+        visit(projection.get());
+    }
+}
+
 void ParsedExpressionVisitor::visitChildrenUnsafe(ParsedExpression& expr) {
     switch (expr.getExpressionType()) {
     case ExpressionType::CASE_ELSE: {
         visitCaseChildrenUnsafe(expr);
     } break;
+    case ExpressionType::LAMBDA: {
+        visitUnsafe(expr.cast<ParsedLambdaExpression>().getFunctionExpr());
+    } break;
     case ExpressionType::SUBQUERY: {
         auto& subquery = expr.cast<ParsedSubqueryExpression>();
+        for (auto& element : subquery.getPatternElementsUnsafe()) {
+            visitNodePatternUnsafe(*element.getFirstNodePatternUnsafe());
+            for (auto i = 0u; i < element.getNumPatternElementChains(); ++i) {
+                auto chain = element.getPatternElementChainUnsafe(i);
+                visitRelPatternUnsafe(*chain->getRelPatternUnsafe());
+                visitNodePatternUnsafe(*chain->getNodePatternUnsafe());
+            }
+        }
         if (subquery.hasWhereClause()) {
             visitUnsafe(subquery.getWhereClauseUnsafe());
         }
@@ -134,6 +179,26 @@ void ParsedExpressionVisitor::visitChildrenUnsafe(ParsedExpression& expr) {
             visitUnsafe(expr.getChild(i));
         }
     }
+    }
+}
+
+void ParsedExpressionVisitor::visitNodePatternUnsafe(NodePattern& pattern) {
+    for (auto& [_, value] : pattern.getPropertyKeyValsUnsafe()) {
+        visitUnsafe(value.get());
+    }
+}
+
+void ParsedExpressionVisitor::visitRelPatternUnsafe(RelPattern& pattern) {
+    visitNodePatternUnsafe(pattern);
+    auto recursiveInfo = pattern.getRecursiveInfoUnsafe();
+    if (recursiveInfo->whereExpression != nullptr) {
+        visitUnsafe(recursiveInfo->whereExpression.get());
+    }
+    for (auto& projection : recursiveInfo->relProjectionList) {
+        visitUnsafe(projection.get());
+    }
+    for (auto& projection : recursiveInfo->nodeProjectionList) {
+        visitUnsafe(projection.get());
     }
 }
 
@@ -192,13 +257,110 @@ void ReadWriteExprAnalyzer::visitFunctionExpr(const ParsedExpression* expr) {
     }
 }
 
+void ParsedVariableNameCollector::visitVariableExpr(const ParsedExpression* expr) {
+    names.insert(expr->constCast<ParsedVariableExpression>().getVariableName());
+}
+
+void ParsedVariableNameCollector::visitLambdaExpr(const ParsedExpression* expr) {
+    for (auto& name : expr->constCast<ParsedLambdaExpression>().getVarNames()) {
+        names.insert(name);
+    }
+}
+
+void ParsedVariableNameCollector::visitSubqueryExpr(const ParsedExpression* expr) {
+    auto& subquery = expr->constCast<ParsedSubqueryExpression>();
+    for (auto& name : subquery.getPatternVariableNames()) {
+        names.insert(name);
+    }
+    for (auto& name : subquery.getRecursivePatternVariableNames()) {
+        names.insert(name);
+    }
+}
+
+MacroParameterReplacer::MacroParameterReplacer(
+    const std::unordered_map<std::string, ParsedExpression*>& nameToExpr)
+    : nameToExpr{nameToExpr} {
+    auto collector = ParsedVariableNameCollector();
+    for (auto& [_, expr] : nameToExpr) {
+        if (expr != nullptr) {
+            collector.visit(expr);
+        }
+    }
+    argumentVarNames = collector.getNames();
+}
+
 std::unique_ptr<ParsedExpression> MacroParameterReplacer::replace(
     std::unique_ptr<ParsedExpression> input) {
     if (nameToExpr.contains(input->getRawName())) {
         return nameToExpr.at(input->getRawName())->copy();
     }
+    auto collector = ParsedVariableNameCollector();
+    collector.visit(input.get());
+    usedVarNames = argumentVarNames;
+    usedVarNames.insert(collector.getNames().begin(), collector.getNames().end());
     visitUnsafe(input.get());
     return input;
+}
+
+// A lambda variable hides a variable of the same name of the enclosing scope in the lambda body
+// (cntSafety/RiaGraph#333). An argument put into the body of such a lambda still means the
+// caller's variable: with CREATE MACRO m(y) AS list_transform(l, x -> x + y), m(x) adds the
+// caller's x. So a lambda variable that an argument names is renamed first, to a name used
+// nowhere in the arguments and the body.
+std::string MacroParameterReplacer::renameLambdaVariable(ParsedLambdaExpression& lambda,
+    const std::string& name) {
+    std::string newName;
+    auto suffix = 0u;
+    do {
+        newName = std::format("{}_{}", name, ++suffix);
+    } while (usedVarNames.contains(newName));
+    usedVarNames.insert(newName);
+    auto variable = ParsedVariableExpression(newName, newName);
+    auto renaming = std::unordered_map<std::string, ParsedExpression*>{{name, &variable}};
+    lambda.setFunctionExpr(
+        MacroParameterReplacer(renaming).replace(lambda.getFunctionExpr()->copy()));
+    return newName;
+}
+
+void MacroParameterReplacer::visitUnsafe(ParsedExpression* expr) {
+    const auto numBoundNames = boundNames.size();
+    switch (expr->getExpressionType()) {
+    case ExpressionType::LAMBDA: {
+        auto& lambda = expr->cast<ParsedLambdaExpression>();
+        auto varNames = lambda.getVarNames();
+        for (auto& name : varNames) {
+            if (argumentVarNames.contains(name)) {
+                name = renameLambdaVariable(lambda, name);
+            }
+            boundNames.push_back(name);
+        }
+        lambda.setVarNames(std::move(varNames));
+    } break;
+    case ExpressionType::SUBQUERY: {
+        auto& subquery = expr->constCast<ParsedSubqueryExpression>();
+        for (auto& name : subquery.getPatternVariableNames()) {
+            boundNames.push_back(name);
+        }
+        // The variables of a recursive relationship (r, n | WHERE ...) are bound in its
+        // predicate and projections only. Hiding them in the whole subquery is the simpler rule.
+        for (auto& name : subquery.getRecursivePatternVariableNames()) {
+            boundNames.push_back(name);
+        }
+    } break;
+    default:
+        break;
+    }
+    ParsedExpressionVisitor::visitUnsafe(expr);
+    boundNames.resize(numBoundNames);
+}
+
+void MacroParameterReplacer::replaceSlot(std::unique_ptr<ParsedExpression>& slot) {
+    if (slot == nullptr) {
+        return;
+    }
+    if (auto replace = getReplace(slot->getRawName())) {
+        slot = std::move(replace);
+    }
 }
 
 void MacroParameterReplacer::visitSwitchUnsafe(ParsedExpression* expr) {
@@ -229,6 +391,46 @@ void MacroParameterReplacer::visitSwitchUnsafe(ParsedExpression* expr) {
             }
         }
     } break;
+    // The body of a lambda and the expressions of a subquery are not children of the
+    // expression, so the default case below does not reach them (cntSafety/RiaGraph#297).
+    case ExpressionType::LAMBDA: {
+        auto& lambda = expr->cast<ParsedLambdaExpression>();
+        if (auto replace = getReplace(lambda.getFunctionExpr()->getRawName())) {
+            lambda.setFunctionExpr(std::move(replace));
+        }
+    } break;
+    case ExpressionType::SUBQUERY: {
+        auto& subquery = expr->cast<ParsedSubqueryExpression>();
+        auto replaceInNode = [&](NodePattern& pattern) {
+            for (auto& [_, value] : pattern.getPropertyKeyValsUnsafe()) {
+                replaceSlot(value);
+            }
+        };
+        auto replaceInRel = [&](RelPattern& pattern) {
+            replaceInNode(pattern);
+            auto recursiveInfo = pattern.getRecursiveInfoUnsafe();
+            replaceSlot(recursiveInfo->whereExpression);
+            for (auto& projection : recursiveInfo->relProjectionList) {
+                replaceSlot(projection);
+            }
+            for (auto& projection : recursiveInfo->nodeProjectionList) {
+                replaceSlot(projection);
+            }
+        };
+        for (auto& element : subquery.getPatternElementsUnsafe()) {
+            replaceInNode(*element.getFirstNodePatternUnsafe());
+            for (auto i = 0u; i < element.getNumPatternElementChains(); ++i) {
+                auto chain = element.getPatternElementChainUnsafe(i);
+                replaceInRel(*chain->getRelPatternUnsafe());
+                replaceInNode(*chain->getNodePatternUnsafe());
+            }
+        }
+        if (subquery.hasWhereClause()) {
+            if (auto replace = getReplace(subquery.getWhereClause()->getRawName())) {
+                subquery.setWhereClause(std::move(replace));
+            }
+        }
+    } break;
     default: {
         for (auto i = 0u; i < expr->getNumChildren(); ++i) {
             auto child = expr->getChild(i);
@@ -242,6 +444,9 @@ void MacroParameterReplacer::visitSwitchUnsafe(ParsedExpression* expr) {
 }
 
 std::unique_ptr<ParsedExpression> MacroParameterReplacer::getReplace(const std::string& name) {
+    if (std::find(boundNames.begin(), boundNames.end(), name) != boundNames.end()) {
+        return nullptr;
+    }
     if (nameToExpr.contains(name)) {
         return nameToExpr.at(name)->copy();
     }

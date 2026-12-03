@@ -41,11 +41,25 @@ TEST(NamespaceParserTest, RenameNamesSourceAndTarget) {
     EXPECT_EQ(rename.name, "Team A");
     EXPECT_EQ(rename.newName, "team_b");
     EXPECT_FALSE(rename.ifExists);
-    // GLOBAL parses as a name here; the catalog rejects it as source and target.
+    EXPECT_FALSE(rename.nameIsGlobal);
+    EXPECT_FALSE(rename.newNameIsGlobal);
+    // The keyword GLOBAL, in any casing, parses as a name marked as the keyword, which the binder
+    // rejects; quoted, the same text is an ordinary name (#324).
     const auto& global = statements[1]->constCast<NamespaceStatement>();
     EXPECT_EQ(global.action, NamespaceAction::RENAME);
     EXPECT_EQ(global.name, "global");
+    EXPECT_TRUE(global.nameIsGlobal);
     EXPECT_EQ(global.newName, "GLOBAL");
+    EXPECT_FALSE(global.newNameIsGlobal);
+    auto ddl = Parser::parseQuery("CREATE NAMESPACE Global; DROP NAMESPACE `global`");
+    EXPECT_TRUE(ddl[0]->constCast<NamespaceStatement>().nameIsGlobal);
+    EXPECT_FALSE(ddl[1]->constCast<NamespaceStatement>().nameIsGlobal);
+    EXPECT_EQ(ddl[1]->constCast<NamespaceStatement>().name, "global");
+    // In a selector the keyword sets `global`; a quoted GLOBAL is a name.
+    auto use = Parser::parseQuery("USE NAMESPACE `GLOBAL`, global");
+    EXPECT_TRUE(use[0]->constCast<NamespaceStatement>().selector.global);
+    EXPECT_EQ(use[0]->constCast<NamespaceStatement>().selector.names,
+        std::vector<std::string>{"GLOBAL"});
     EXPECT_THROW(Parser::parseQuery("ALTER NAMESPACE IF EXISTS a RENAME TO b"), ParserException);
     EXPECT_THROW(Parser::parseQuery("ALTER NAMESPACE a RENAME TO b, c"), ParserException);
     EXPECT_THROW(Parser::parseQuery("ALTER NAMESPACE a RENAME b"), ParserException);
@@ -135,9 +149,56 @@ TEST(NamespaceParserTest, ExistingPatternsDoNotAcquireSelectors) {
 
 TEST(NamespaceParserTest, InvalidSelectorPlacementAndExpressionsAreRejected) {
     EXPECT_THROW(Parser::parseQuery("MATCH (a IN 'team_a') RETURN a"), ParserException);
-    EXPECT_THROW(Parser::parseQuery("MATCH (a IN $ns) RETURN a"), ParserException);
     EXPECT_THROW(Parser::parseQuery("MATCH (a IN team_a:Person) RETURN a"), ParserException);
     EXPECT_THROW(Parser::parseQuery("MATCH (a IN team_a IN team_b) RETURN a"), ParserException);
+    // A parameter is a whole selector (#197), never part of a list or an expression.
+    EXPECT_THROW(Parser::parseQuery("MATCH (a IN team_a, $ns) RETURN a"), ParserException);
+    EXPECT_THROW(Parser::parseQuery("MATCH (a IN $ns, team_a) RETURN a"), ParserException);
+    EXPECT_THROW(Parser::parseQuery("MATCH (a IN $ns + 'x') RETURN a"), ParserException);
+    EXPECT_THROW(Parser::parseQuery("ALTER NAMESPACE $a RENAME TO b"), ParserException);
+    EXPECT_THROW(Parser::parseQuery("USE NAMESPACE $ns"), ParserException);
+}
+
+TEST(NamespaceParserTest, ParametersStandForWholeSelectors) {
+    auto statements = Parser::parseQuery("MATCH (a:Person {id: 36} IN $inner)-[r IN $edge]->"
+                                         "(b)-[s*1..2 IN $1]->(c) IN $outer RETURN a");
+    const auto* query = statements[0]->constCast<RegularQuery>().getSingleQuery(0);
+    const auto& match = query->getReadingClause(0)->constCast<MatchClause>();
+    EXPECT_EQ(match.getNamespaceSelector()->parameter, "outer");
+    const auto& element = match.getPatternElementsRef()[0];
+    const auto& inner = *element.getFirstNodePattern()->getNamespaceSelector();
+    EXPECT_EQ(inner.parameter, "inner");
+    EXPECT_TRUE(inner.names.empty());
+    EXPECT_FALSE(inner.global || inner.all);
+    EXPECT_EQ(element.getFirstNodePattern()->getPropertyKeyVals().size(), 1);
+    EXPECT_EQ(element.getPatternElementChain(0)->getRelPattern()->getNamespaceSelector()->parameter,
+        "edge");
+    EXPECT_FALSE(element.getPatternElementChain(0)->getNodePattern()->getNamespaceSelector());
+    EXPECT_EQ(element.getPatternElementChain(1)->getRelPattern()->getNamespaceSelector()->parameter,
+        "1");
+    auto writes = Parser::parseQuery("CREATE (a:Person {id: 1} IN $t) IN $d SET a IN $m, a.x = $m "
+                                     "MERGE (b:Person {id: 2}) IN $d ON MATCH SET b IN $m "
+                                     "ON CREATE SET b.x = 1");
+    const auto* write = writes[0]->constCast<RegularQuery>().getSingleQuery(0);
+    const auto& create = write->getUpdatingClause(0)->constCast<InsertClause>();
+    EXPECT_EQ(create.getNamespaceSelector()->parameter, "d");
+    const auto& set = write->getUpdatingClause(1)->constCast<SetClause>();
+    ASSERT_EQ(set.getNamespaceMoves().size(), 1);
+    EXPECT_EQ(set.getNamespaceMoves()[0].destination.parameter, "m");
+    EXPECT_EQ(set.getSetItemsRef().size(), 1);
+    const auto& merge = write->getUpdatingClause(2)->constCast<MergeClause>();
+    EXPECT_EQ(merge.getNamespaceSelector()->parameter, "d");
+    ASSERT_EQ(merge.getOnMatchNamespaceMoves().size(), 1);
+    EXPECT_EQ(merge.getOnMatchNamespaceMoves()[0].destination.parameter, "m");
+    auto ddl = Parser::parseQuery("CREATE NAMESPACE IF NOT EXISTS $n; DROP NAMESPACE $n; "
+                                  "CREATE NAMESPACE n");
+    EXPECT_EQ(ddl[0]->constCast<NamespaceStatement>().nameParameter, "n");
+    EXPECT_TRUE(ddl[0]->constCast<NamespaceStatement>().name.empty());
+    EXPECT_TRUE(ddl[0]->constCast<NamespaceStatement>().ifExists);
+    EXPECT_EQ(ddl[1]->constCast<NamespaceStatement>().action, NamespaceAction::DROP);
+    EXPECT_EQ(ddl[1]->constCast<NamespaceStatement>().nameParameter, "n");
+    EXPECT_TRUE(ddl[2]->constCast<NamespaceStatement>().nameParameter.empty());
+    EXPECT_EQ(ddl[2]->constCast<NamespaceStatement>().name, "n");
 }
 
 // A bare USE NAMESPACE is an empty selection, not USE <database named NAMESPACE> (RiaGraphDev#100).

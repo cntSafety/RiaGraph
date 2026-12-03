@@ -3,6 +3,7 @@
 #include <exception>
 
 #include "common/assert.h"
+#include "common/exception/runtime.h"
 #include "common/types/types.h"
 #include "storage/buffer_manager/buffer_manager.h"
 #include "storage/buffer_manager/memory_manager.h"
@@ -518,12 +519,41 @@ bool ChunkedNodeGroup::lookup(const Transaction* transaction, const TableScanSta
     return true;
 }
 
+// A row's updates live in the column chunks' update chains and its deletion in the version info;
+// each of the two checks its own kind of conflict when it is written (UpdateInfo::update,
+// VectorVersionInfo::delete_). With multi-writes an update and a delete of one row by two
+// concurrent transactions must conflict as well (first writer wins), or both commit and the update
+// is lost. The check and the write happen under writeConflictMtx, so two writers of a row cannot
+// both pass the check. Local storage (DUMMY) has no concurrent writer.
 void ChunkedNodeGroup::update(const Transaction* transaction, row_idx_t rowIdxInChunk,
     column_id_t columnID, const ValueVector& propertyVector) {
+    if (transaction->isDummy()) {
+        getColumnChunk(columnID).update(transaction, rowIdxInChunk, propertyVector);
+        return;
+    }
+    std::lock_guard lock{writeConflictMtx};
+    if (versionInfo) {
+        const auto deletion = versionInfo->getDeleteCommitTS(rowIdxInChunk);
+        if (deletion != INVALID_TRANSACTION && deletion != transaction->getID() &&
+            deletion > transaction->getStartTS()) {
+            throw RuntimeException(
+                "Write-write conflict: updating a row that is deleted by another transaction.");
+        }
+    }
     getColumnChunk(columnID).update(transaction, rowIdxInChunk, propertyVector);
 }
 
 bool ChunkedNodeGroup::delete_(const Transaction* transaction, row_idx_t rowIdxInChunk) {
+    std::unique_lock<std::mutex> lock;
+    if (!transaction->isDummy()) {
+        lock = std::unique_lock{writeConflictMtx};
+        for (const auto& chunk : chunks) {
+            if (chunk->hasConflictingUpdate(transaction, rowIdxInChunk)) {
+                throw RuntimeException(
+                    "Write-write conflict: deleting a row that is updated by another transaction.");
+            }
+        }
+    }
     if (!versionInfo) {
         versionInfo = std::make_unique<VersionInfo>();
     }

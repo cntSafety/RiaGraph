@@ -2,7 +2,6 @@
 #include "planner/operator/factorization/flatten_resolver.h"
 #include "planner/operator/logical_assert.h"
 #include "planner/operator/logical_cross_product.h"
-#include "planner/operator/scan/logical_dummy_scan.h"
 #include "planner/planner.h"
 
 using namespace riag::binder;
@@ -45,11 +44,9 @@ void Planner::planAssertClause(const BoundReadingClause& readingClause, LogicalP
     // exactly one) is crossed with the materialized rows. The check plan reads the materialized
     // table, so it is built after it: the same plumbing as a correlated subquery, with a cross
     // product instead of a hash join because a global aggregate has no join key.
-    if (plan.getSchema()->getExpressionsInScope().empty()) {
-        // A dummy scan's row has no column to materialize (ASSERT count(*) = 1 at the start of a
-        // query); give it one.
-        appendProjection(expression_vector{LogicalDummyScan::getDummyExpression()}, plan);
-    }
+    // A dummy scan's row has no column to materialize (ASSERT count(*) = 1 at the start of a
+    // query); give it one before the outer columns are read off the scope.
+    appendPlaceholderIfScopeIsEmpty(plan);
     auto outerExprs = plan.getSchema()->getExpressionsInScope();
     auto aggregates = assertClause.getAggregates();
     auto inputs = getAggregateInputs(aggregates, *plan.getSchema());

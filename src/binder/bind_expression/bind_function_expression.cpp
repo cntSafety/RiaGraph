@@ -21,6 +21,7 @@
 #include "function/uuid/vector_uuid_functions.h"
 #include "parser/expression/parsed_expression_visitor.h"
 #include "parser/expression/parsed_function_expression.h"
+#include "parser/expression/parsed_subquery_expression.h"
 #include "storage/storage_manager.h"
 #include "storage/table/node_table.h"
 #include "transaction/transaction.h"
@@ -311,6 +312,22 @@ std::shared_ptr<Expression> ExpressionBinder::bindMacroExpression(
     auto transaction = transaction::Transaction::Get(*context);
     auto scalarMacroFunction =
         Catalog::Get(*context)->getScalarMacroFunction(transaction, macroName);
+    // A subquery in the macro body binds its pattern variables where the macro is called. One
+    // that is already bound there would make the pattern refer to the caller's variable instead
+    // of a new one, and so change what the macro computes.
+    auto subqueryCollector = ParsedSubqueryExprCollector();
+    subqueryCollector.visit(scalarMacroFunction->expression.get());
+    for (auto subqueryExpr : subqueryCollector.getSubqueryExprs()) {
+        auto& subquery = subqueryExpr->constCast<ParsedSubqueryExpression>();
+        for (auto& variableName : subquery.getPatternVariableNames()) {
+            if (binder->scope.contains(variableName)) {
+                throw BinderException{std::format(
+                    "Variable {} is bound by a subquery in the body of macro {} and is already "
+                    "in scope where the macro is called. Rename one of the two.",
+                    variableName, macroName)};
+            }
+        }
+    }
     auto macroExpr = scalarMacroFunction->expression->copy();
     auto parameterVals = scalarMacroFunction->getDefaultParameterVals();
     auto& parsedFuncExpr = parsedExpression.constCast<ParsedFunctionExpression>();

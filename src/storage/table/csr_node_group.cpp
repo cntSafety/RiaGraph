@@ -971,6 +971,22 @@ void CSRNodeGroup::serialize(Serializer& serializer) {
     }
 }
 
+namespace {
+// Takes back the frees of every range handed to it as freed (see the catch path below).
+class FreeRevoker final : public PageAllocator {
+public:
+    explicit FreeRevoker(PageAllocator& pageAllocator)
+        : PageAllocator(pageAllocator.getDataFH()), pageAllocator{pageAllocator} {}
+
+    PageRange allocatePageRange(page_idx_t) override { UNREACHABLE_CODE; }
+    void freePageRange(PageRange block) override { pageAllocator.revokeFreedPageRange(block); }
+    bool revokeFreedPageRange(PageRange) override { UNREACHABLE_CODE; }
+
+private:
+    PageAllocator& pageAllocator;
+};
+} // namespace
+
 void CSRNodeGroup::checkpoint(MemoryManager&, NodeGroupCheckpointState& state) {
     const auto lock = chunkedGroups.lock();
     auto& csrState = state.cast<CSRNodeGroupCheckpointState>();
@@ -1038,8 +1054,9 @@ void CSRNodeGroup::checkpoint(MemoryManager&, NodeGroupCheckpointState& state) {
     // source nodes, and the next checkpoint persists the corruption (see #1051). Snapshot
     // the persistent group (chunk metadata only; the group version info is transplanted on
     // restore) and the shadow file so the group's work can be undone if any step below
-    // throws. Page allocations are rewound separately by PageManager::rollbackCheckpoint,
-    // and the in-memory CSR index and chunked groups are only consumed on success (see
+    // throws. The frees of the restored chunks' pages are taken back there; the pages the
+    // failed work allocated are not reclaimed (one group's rewrite at most, named by nothing).
+    // The in-memory CSR index and chunked groups are only consumed on success (see
     // finalizeCheckpoint), so they need no restore.
     std::shared_ptr<common::BufferWriter> persistentSnapshot;
     if (persistentChunkGroup != nullptr) {
@@ -1100,6 +1117,14 @@ void CSRNodeGroup::checkpoint(MemoryManager&, NodeGroupCheckpointState& state) {
                 }
             }
             persistentChunkGroup = std::move(restoredGroup);
+            // The restored chunks name their old pages again, and the work above may have freed
+            // some of them (a column rewritten out of place, dropped columns, an emptied group)
+            // before it threw. Those frees must not stand, or the pages would be reused under
+            // the restored chunks. A group under a scan pin deferred its frees instead, and
+            // discard() dropped them; nothing is found to take back then.
+            FreeRevoker revoker{csrState.pageAllocator};
+            PageReclaimDeferralScope noDeferral{nullptr};
+            persistentChunkGroup->reclaimStorage(revoker);
         }
         if (shadowFile != nullptr) {
             shadowFile->rollbackToSavepoint(shadowSavepoint);

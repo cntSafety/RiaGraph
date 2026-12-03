@@ -3,6 +3,9 @@
 #include "binder/expression/path_expression.h"
 #include "binder/expression/rel_expression.h"
 #include "common/string_utils.h"
+#include "function/cast/cast_function_bind_data.h"
+#include "function/cast/vector_cast_functions.h"
+#include "storage/buffer_manager/memory_manager.h"
 
 using namespace riag::main;
 using namespace riag::common;
@@ -11,18 +14,50 @@ using namespace riag::binder;
 namespace riag {
 namespace evaluator {
 
-// For each result field vector, find its corresponding input field vector if exist.
-static std::vector<ValueVector*> getFieldVectors(const LogicalType& inputType,
-    const LogicalType& resultType, ValueVector* inputVector) {
-    std::vector<ValueVector*> result;
+void PathExpressionEvaluator::FieldCast::cast(const ValueVector& inputVector, offset_t inputPos,
+    ValueVector& resultVector, offset_t resultPos) {
+    input->resetAuxiliaryBuffer();
+    output->resetAuxiliaryBuffer();
+    input->setNull(0, false);
+    input->copyFromVectorData(0, &inputVector, inputPos);
+    execFunc({input}, {&input->state->getSelVectorUnsafe()}, *output,
+        &output->state->getSelVectorUnsafe(), bindData.get());
+    if (output->isNull(0)) {
+        resultVector.setNull(resultPos, true);
+        return;
+    }
+    resultVector.copyFromVectorData(resultPos, output.get(), 0);
+}
+
+// For each result field vector, find its corresponding input field vector if exist, and how to
+// cast it when its type is not the result field's.
+static std::vector<PathExpressionEvaluator::FieldInput> getFieldVectors(
+    const LogicalType& inputType, const LogicalType& resultType, ValueVector* inputVector,
+    storage::MemoryManager* memoryManager) {
+    std::vector<PathExpressionEvaluator::FieldInput> result;
     for (auto& field : StructType::getFields(resultType)) {
         auto fieldName = StringUtils::getUpper(field.getName());
-        if (StructType::hasField(inputType, fieldName)) {
-            auto idx = StructType::getFieldIdx(inputType, fieldName);
-            result.push_back(StructVector::getFieldVector(inputVector, idx).get());
-        } else {
-            result.push_back(nullptr);
+        auto& fieldInput = result.emplace_back();
+        if (!StructType::hasField(inputType, fieldName)) {
+            continue;
         }
+        auto idx = StructType::getFieldIdx(inputType, fieldName);
+        fieldInput.vector = StructVector::getFieldVector(inputVector, idx).get();
+        const auto& inputFieldType = fieldInput.vector->dataType;
+        if (inputFieldType == field.getType()) {
+            continue;
+        }
+        auto cast = std::make_unique<PathExpressionEvaluator::FieldCast>();
+        auto state = DataChunkState::getSingleValueDataChunkState();
+        cast->input = std::make_shared<ValueVector>(inputFieldType.copy(), memoryManager);
+        cast->input->setState(state);
+        cast->output = std::make_shared<ValueVector>(field.getType().copy(), memoryManager);
+        cast->output->setState(state);
+        cast->execFunc =
+            function::CastFunction::bindCastFunction("CAST", inputFieldType, field.getType())
+                ->execFunc;
+        cast->bindData = std::make_unique<function::CastFunctionBindData>(field.getType().copy());
+        fieldInput.cast = std::move(cast);
     }
     return result;
 }
@@ -30,6 +65,7 @@ static std::vector<ValueVector*> getFieldVectors(const LogicalType& inputType,
 void PathExpressionEvaluator::init(const processor::ResultSet& resultSet,
     main::ClientContext* clientContext) {
     ExpressionEvaluator::init(resultSet, clientContext);
+    auto* memoryManager = storage::MemoryManager::Get(*clientContext);
     auto resultNodesIdx = StructType::getFieldIdx(resultVector->dataType, InternalKeyword::NODES);
     resultNodesVector = StructVector::getFieldVector(resultVector.get(), resultNodesIdx).get();
     auto resultNodesDataVector = ListVector::getDataVector(resultNodesVector);
@@ -49,12 +85,12 @@ void PathExpressionEvaluator::init(const processor::ResultSet& resultSet,
         vectors->input = children[i]->resultVector.get();
         switch (child->dataType.getLogicalTypeID()) {
         case LogicalTypeID::NODE: {
-            vectors->nodeFieldVectors =
-                getFieldVectors(child->dataType, pathExpression->getNodeType(), vectors->input);
+            vectors->nodeFieldVectors = getFieldVectors(child->dataType,
+                pathExpression->getNodeType(), vectors->input, memoryManager);
         } break;
         case LogicalTypeID::REL: {
-            vectors->relFieldVectors =
-                getFieldVectors(child->dataType, pathExpression->getRelType(), vectors->input);
+            vectors->relFieldVectors = getFieldVectors(child->dataType,
+                pathExpression->getRelType(), vectors->input, memoryManager);
         } break;
         case LogicalTypeID::RECURSIVE_REL: {
             auto rel = (RelExpression*)child;
@@ -64,13 +100,13 @@ void PathExpressionEvaluator::init(const processor::ResultSet& resultSet,
             vectors->nodesInput = StructVector::getFieldVector(vectors->input, nodeFieldIdx).get();
             vectors->nodesDataInput = ListVector::getDataVector(vectors->nodesInput);
             vectors->nodeFieldVectors = getFieldVectors(recursiveNode->dataType,
-                pathExpression->getNodeType(), vectors->nodesDataInput);
+                pathExpression->getNodeType(), vectors->nodesDataInput, memoryManager);
             auto relFieldIdx =
                 StructType::getFieldIdx(vectors->input->dataType, InternalKeyword::RELS);
             vectors->relsInput = StructVector::getFieldVector(vectors->input, relFieldIdx).get();
             vectors->relsDataInput = ListVector::getDataVector(vectors->relsInput);
             vectors->relFieldVectors = getFieldVectors(recursiveRel->dataType,
-                pathExpression->getRelType(), vectors->relsDataInput);
+                pathExpression->getRelType(), vectors->relsDataInput, memoryManager);
         } break;
         default:
             UNREACHABLE_CODE;
@@ -195,17 +231,21 @@ uint64_t PathExpressionEvaluator::copyRels(sel_t resultPos) {
 }
 
 void PathExpressionEvaluator::copyFieldVectors(offset_t inputVectorPos,
-    const std::vector<ValueVector*>& inputFieldVectors, offset_t& resultVectorPos,
+    const std::vector<FieldInput>& inputFieldVectors, offset_t& resultVectorPos,
     const std::vector<ValueVector*>& resultFieldVectors) {
     DASSERT(resultFieldVectors.size() == inputFieldVectors.size());
     for (auto i = 0u; i < inputFieldVectors.size(); ++i) {
-        auto inputFieldVector = inputFieldVectors[i];
+        auto& [inputFieldVector, cast] = inputFieldVectors[i];
         auto resultFieldVector = resultFieldVectors[i];
         if (inputFieldVector == nullptr || inputFieldVector->isNull(inputVectorPos)) {
             resultFieldVector->setNull(resultVectorPos, true);
             continue;
         }
         resultFieldVector->setNull(resultVectorPos, false);
+        if (cast != nullptr) {
+            cast->cast(*inputFieldVector, inputVectorPos, *resultFieldVector, resultVectorPos);
+            continue;
+        }
         DASSERT(inputFieldVector->dataType == resultFieldVector->dataType);
         resultFieldVector->copyFromVectorData(resultVectorPos, inputFieldVector, inputVectorPos);
     }

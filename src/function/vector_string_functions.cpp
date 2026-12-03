@@ -2,6 +2,7 @@
 
 #include <limits>
 
+#include "binder/expression/expression.h"
 #include "common/exception/overflow.h"
 #include "function/string/functions/array_extract_function.h"
 #include "function/string/functions/contains_function.h"
@@ -154,6 +155,19 @@ void ConcatFunction::execFunc(const std::vector<std::shared_ptr<common::ValueVec
     }
 }
 
+void StringConcat::operation(string_t& left, string_t& right, string_t& result,
+    ValueVector& resultValueVector) {
+    auto len = left.len + right.len;
+    StringVector::reserveString(&resultValueVector, result, len);
+    auto dstData = string_t::isShortString(len) ? result.prefix :
+                                                  reinterpret_cast<uint8_t*>(result.overflowPtr);
+    memcpy(dstData, left.getData(), left.len);
+    memcpy(dstData + left.len, right.getData(), right.len);
+    if (!string_t::isShortString(len)) {
+        memcpy(result.prefix, dstData, string_t::PREFIX_LENGTH);
+    }
+}
+
 function_set ConcatFunction::getFunctionSet() {
     function_set functionSet;
     auto function = std::make_unique<ScalarFunction>(name,
@@ -163,24 +177,54 @@ function_set ConcatFunction::getFunctionSet() {
     return functionSet;
 }
 
-function_set ContainsFunction::getFunctionSet() {
+// A string predicate with an operand that is not a STRING is NULL.
+static void nonStringOperandExecFunc(const std::vector<std::shared_ptr<ValueVector>>& /*params*/,
+    const std::vector<SelectionVector*>& /*paramSelVectors*/, ValueVector& result,
+    SelectionVector* resultSelVector, void* /*dataPtr*/) {
+    for (auto i = 0u; i < resultSelVector->getSelSize(); i++) {
+        result.setNull((*resultSelVector)[i], true);
+    }
+}
+
+// The operands are not cast: their values are never read. An untyped NULL has type ANY and is
+// bound as a STRING, since a vector cannot have type ANY.
+static std::unique_ptr<FunctionBindData> nonStringOperandBindFunc(
+    const ScalarBindFuncInput& input) {
+    logical_type_vec_t paramTypes;
+    for (auto& argument : input.arguments) {
+        const auto& type = argument->getDataType();
+        paramTypes.push_back(
+            type.getLogicalTypeID() == LogicalTypeID::ANY ? LogicalType::STRING() : type.copy());
+    }
+    return std::make_unique<FunctionBindData>(std::move(paramTypes), LogicalType::BOOL());
+}
+
+// STARTS WITH, ENDS WITH and CONTAINS compare STRINGs only. As in Neo4j, any other operand makes
+// the predicate NULL instead of being cast to STRING (cntSafety/RiaGraph#216). The (ANY, ANY)
+// overload costs less than a cast to STRING and more than a STRING operand, so it is chosen
+// exactly when an operand has a type other than STRING; NULL and a parameter of unknown type (ANY)
+// still bind to the STRING overload.
+template<typename OP>
+static function_set getStringPredicateFunctionSet(const char* name) {
     function_set functionSet;
     functionSet.emplace_back(make_unique<ScalarFunction>(name,
         std::vector<LogicalTypeID>{LogicalTypeID::STRING, LogicalTypeID::STRING},
-        LogicalTypeID::BOOL,
-        ScalarFunction::BinaryExecFunction<string_t, string_t, uint8_t, Contains>,
-        ScalarFunction::BinarySelectFunction<string_t, string_t, Contains>));
+        LogicalTypeID::BOOL, ScalarFunction::BinaryExecFunction<string_t, string_t, uint8_t, OP>,
+        ScalarFunction::BinarySelectFunction<string_t, string_t, OP>));
+    auto nonString = make_unique<ScalarFunction>(name,
+        std::vector<LogicalTypeID>{LogicalTypeID::ANY, LogicalTypeID::ANY}, LogicalTypeID::BOOL,
+        nonStringOperandExecFunc);
+    nonString->bindFunc = nonStringOperandBindFunc;
+    functionSet.emplace_back(std::move(nonString));
     return functionSet;
 }
 
+function_set ContainsFunction::getFunctionSet() {
+    return getStringPredicateFunctionSet<Contains>(name);
+}
+
 function_set EndsWithFunction::getFunctionSet() {
-    function_set functionSet;
-    functionSet.emplace_back(make_unique<ScalarFunction>(name,
-        std::vector<LogicalTypeID>{LogicalTypeID::STRING, LogicalTypeID::STRING},
-        LogicalTypeID::BOOL,
-        ScalarFunction::BinaryExecFunction<string_t, string_t, uint8_t, EndsWith>,
-        ScalarFunction::BinarySelectFunction<string_t, string_t, EndsWith>));
-    return functionSet;
+    return getStringPredicateFunctionSet<EndsWith>(name);
 }
 
 function_set LeftFunction::getFunctionSet() {
@@ -271,13 +315,7 @@ function_set RpadFunction::getFunctionSet() {
 }
 
 function_set StartsWithFunction::getFunctionSet() {
-    function_set functionSet;
-    functionSet.emplace_back(make_unique<ScalarFunction>(name,
-        std::vector<LogicalTypeID>{LogicalTypeID::STRING, LogicalTypeID::STRING},
-        LogicalTypeID::BOOL,
-        ScalarFunction::BinaryExecFunction<string_t, string_t, uint8_t, StartsWith>,
-        ScalarFunction::BinarySelectFunction<string_t, string_t, StartsWith>));
-    return functionSet;
+    return getStringPredicateFunctionSet<StartsWith>(name);
 }
 
 function_set SubStrFunction::getFunctionSet() {

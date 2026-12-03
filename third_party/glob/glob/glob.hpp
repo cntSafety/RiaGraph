@@ -109,41 +109,63 @@ std::string translate(const std::string &pattern) {
       if (j >= n) {
         result_string += "\\[";
       } else {
-        auto stuff = std::string(pattern.begin() + i, pattern.begin() + j);
-        if (stuff.find("--") == std::string::npos) {
-          string_replace(stuff, std::string{"\\"}, std::string{R"(\\)"});
-        } else {
-          std::vector<std::string> chunks;
-          std::size_t k = 0;
-          if (pattern[i] == '!') {
-            k = i + 2;
-          } else {
-            k = i + 1;
+        // RiaGraph: the bracket translation below follows CPython's fnmatch.translate
+        // (3.9 and later). The upstream port read past the literal "-" (it passed the end
+        // index j as the length argument of std::string::find), appended the chunks to
+        // stuff instead of replacing it, prefixed every chunk with '-', replaced only the
+        // first backslash and kept empty ranges such as "a--", which RE2 rejects.
+        auto replace_all = [](std::string s, char from, const std::string &to) {
+          std::string out;
+          for (auto ch : s) {
+            if (ch == from) {
+              out += to;
+            } else {
+              out.push_back(ch);
+            }
           }
-
-          while (true) {
-            k = pattern.find("-", k, j);
-            if (k == std::string::npos) {
+          return out;
+        };
+        auto stuff = std::string(pattern.begin() + i, pattern.begin() + j);
+        if (stuff.find('-') == std::string::npos) {
+          stuff = replace_all(stuff, '\\', R"(\\)");
+        } else {
+          // Split at the hyphens that form ranges; the first character (after '!') is
+          // literal even if it is a hyphen.
+          std::vector<std::string> chunks;
+          std::size_t k = pattern[i] == '!' ? i + 2 : i + 1;
+          while (k < j) {
+            k = pattern.find('-', k);
+            if (k == std::string::npos || k >= j) {
               break;
             }
             chunks.push_back(std::string(pattern.begin() + i, pattern.begin() + k));
             i = k + 1;
             k = k + 3;
           }
-
-          chunks.push_back(std::string(pattern.begin() + i, pattern.begin() + j));
+          auto chunk = std::string(pattern.begin() + i, pattern.begin() + j);
+          if (!chunk.empty()) {
+            chunks.push_back(chunk);
+          } else if (!chunks.empty()) {
+            chunks.back() += '-';
+          }
+          // Remove empty ranges -- invalid in RE.
+          for (auto c = chunks.empty() ? 0 : chunks.size() - 1; c > 0; c--) {
+            if (!chunks[c - 1].empty() && !chunks[c].empty() &&
+                static_cast<unsigned char>(chunks[c - 1].back()) >
+                    static_cast<unsigned char>(chunks[c].front())) {
+              chunks[c - 1] = chunks[c - 1].substr(0, chunks[c - 1].size() - 1) +
+                              chunks[c].substr(1);
+              chunks.erase(chunks.begin() + c);
+            }
+          }
           // Escape backslashes and hyphens for set difference (--).
           // Hyphens that create ranges shouldn't be escaped.
-          bool first = false;
-          for (auto &s : chunks) {
-            string_replace(s, std::string{"\\"}, std::string{R"(\\)"});
-            string_replace(s, std::string{"-"}, std::string{R"(\-)"});
-            if (first) {
-              stuff += s;
-              first = false;
-            } else {
-              stuff += "-" + s;
+          stuff.clear();
+          for (std::size_t c = 0; c < chunks.size(); c++) {
+            if (c > 0) {
+              stuff += '-';
             }
+            stuff += replace_all(replace_all(chunks[c], '\\', R"(\\)"), '-', R"(\-)");
           }
         }
 
@@ -157,12 +179,23 @@ std::string translate(const std::string &pattern) {
         }
         stuff = result;
         i = j + 1;
-        if (stuff[0] == '!') {
-          stuff = "^" + std::string(stuff.begin() + 1, stuff.end());
-        } else if (stuff[0] == '^' || stuff[0] == '[') {
-          stuff = "\\\\" + stuff;
+        if (stuff.empty()) {
+          // RiaGraph: empty range, never match. CPython emits (?!), which RE2 lacks;
+          // an empty character class is RE2's spelling of "no match".
+          result_string += R"([^\x00-\x{10FFFF}])";
+        } else if (stuff == "!") {
+          // Negated empty range: match any character.
+          result_string += ".";
+        } else {
+          if (stuff[0] == '!') {
+            stuff = "^" + std::string(stuff.begin() + 1, stuff.end());
+          } else if (stuff[0] == '^' || stuff[0] == '[') {
+            // RiaGraph: one backslash, as in CPython; "\\\\" escaped a backslash and
+            // let the class match it.
+            stuff = "\\" + stuff;
+          }
+          result_string = result_string + "[" + stuff + "]";
         }
-        result_string = result_string + "[" + stuff + "]";
       }
     } else {
       // SPECIAL_CHARS

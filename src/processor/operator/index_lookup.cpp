@@ -100,7 +100,7 @@ struct NoIndexLookupCacheImpl final : NoIndexLookupCache {
                     }
                     const auto offset = StorageUtils::getStartOffsetOfNodeGroup(nodeGroupIdx) +
                                         scanResult.startRow + pos;
-                    if (nodeTable->isVisibleNoLock(transaction, offset)) {
+                    if (nodeTable->isCommittedVisibleNoLock(transaction, offset)) {
                         offsets.emplace(readPKValue<T>(*scannedVector, pos), offset);
                     }
                 }

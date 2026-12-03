@@ -68,7 +68,56 @@ void PageManager::freePageRange(PageRange entry) {
     }
 }
 
+void PageManager::setDeferredFreePageRanges(std::vector<PageRange> ranges) {
+    if constexpr (ENABLE_FSM) {
+        common::UniqLock lck{mtx};
+        if (freeSpaceManager->setDeferredFreePages(std::move(ranges))) {
+            version.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+}
+
+void PageManager::holdFreedPageRange(PageRange entry) {
+    if constexpr (ENABLE_FSM) {
+        if (entry.numPages == 0) {
+            return;
+        }
+        common::UniqLock lck{mtx};
+        freeSpaceManager->addHeldFreePages(entry);
+        version.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void PageManager::releaseHeldPageRange(PageRange entry) {
+    if constexpr (ENABLE_FSM) {
+        if (entry.numPages == 0) {
+            return;
+        }
+        // One step under the lock: a checkpoint serializing meanwhile lists the range once,
+        // either as held or as freed.
+        common::UniqLock lck{mtx};
+        freeSpaceManager->releaseHeldFreePages(entry);
+        version.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+bool PageManager::revokeFreedPageRange(PageRange entry) {
+    if constexpr (ENABLE_FSM) {
+        if (entry.numPages == 0) {
+            return false;
+        }
+        common::UniqLock lck{mtx};
+        if (freeSpaceManager->revokeUncheckpointedFreePages(entry)) {
+            version.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+    }
+    return false;
+}
+
 common::page_idx_t PageManager::estimatePagesNeededForSerialize() {
+    // A scan that drops its pin on another thread releases held pages concurrently.
+    common::UniqLock lck{mtx};
     return freeSpaceManager->getMaxNumPagesForSerialization();
 }
 
@@ -81,6 +130,7 @@ void PageManager::freeImmediatelyRewritablePageRange(FileHandle* fileHandle, Pag
 }
 
 void PageManager::serialize(common::Serializer& serializer) {
+    common::UniqLock lck{mtx};
     freeSpaceManager->serialize(serializer);
 }
 

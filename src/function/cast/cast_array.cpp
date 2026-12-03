@@ -29,19 +29,45 @@ bool CastArrayHelper::checkCompatibleNestedTypes(LogicalTypeID sourceTypeID,
     }
 }
 
+// A UNION written to a file (Parquet) is read back as the STRUCT that holds it: the tag field
+// first, then the members. Such a STRUCT is recognised by its tag field (position, name and type)
+// and is cast to a UNION like the UNION it holds (see getUnionCastTagMap). Requiring its members
+// to match the target's exactly sent a file written from another UNION type to the cast of a plain
+// value, which stored the STRUCT's text in a STRING member (cntSafety/RiaGraph#335).
 bool CastArrayHelper::isUnionSpecialCast(const LogicalType& srcType, const LogicalType& dstType) {
     if (srcType.getLogicalTypeID() != LogicalTypeID::STRUCT ||
-        dstType.getLogicalTypeID() != LogicalTypeID::UNION ||
-        !StructType::hasField(srcType, "tag")) {
+        dstType.getLogicalTypeID() != LogicalTypeID::UNION) {
         return false;
     }
-    for (auto& field : StructType::getFields(srcType)) {
-        if (!UnionType::hasField(dstType, field.getName()) ||
-            UnionType::getFieldType(dstType, field.getName()) != field.getType()) {
-            return false;
-        }
+    const auto& fields = StructType::getFields(srcType);
+    return fields.size() > UnionType::getInternalFieldIdx(0) &&
+           fields[UnionType::TAG_FIELD_IDX].getName() == UnionType::TAG_FIELD_NAME &&
+           fields[UnionType::TAG_FIELD_IDX].getType().getLogicalTypeID() ==
+               UnionType::TAG_FIELD_TYPE;
+}
+
+LogicalType CastArrayHelper::getUnionSpecialCastSourceType(const LogicalType& srcType) {
+    const auto& fields = StructType::getFields(srcType);
+    std::vector<StructField> members;
+    for (auto i = UnionType::getInternalFieldIdx(0); i < fields.size(); ++i) {
+        members.push_back(fields[i].copy());
     }
-    return true;
+    return LogicalType::UNION(std::move(members));
+}
+
+// Two equal UNION types are one type, and a value keeps its member: the cast leaves the values
+// where they are, as the binder does when it needs no cast at all. Otherwise each member goes to
+// the target member of the same name, as in a cast between two UNION values.
+std::vector<union_field_idx_t> CastArrayHelper::getUnionCastTagMap(const LogicalType& srcType,
+    const LogicalType& dstType) {
+    auto numFields = UnionType::getNumFields(srcType);
+    std::vector<union_field_idx_t> tagMap(numFields);
+    for (auto i = 0u; i < numFields; ++i) {
+        tagMap[i] = srcType == dstType ?
+                        i :
+                        UnionType::getFieldIdx(dstType, UnionType::getFieldName(srcType, i));
+    }
+    return tagMap;
 }
 
 bool CastArrayHelper::containsListToArray(const LogicalType& srcType, const LogicalType& dstType) {
@@ -53,8 +79,20 @@ bool CastArrayHelper::containsListToArray(const LogicalType& srcType, const Logi
         return true;
     }
 
-    if (!isUnionSpecialCast(srcType, dstType) &&
-        (srcTypeID == LogicalTypeID::UNION || dstTypeID == LogicalTypeID::UNION)) {
+    if (isUnionSpecialCast(srcType, dstType)) {
+        auto srcUnionType = getUnionSpecialCastSourceType(srcType);
+        auto tagMap = getUnionCastTagMap(srcUnionType, dstType);
+        for (auto i = 0u; i < tagMap.size(); ++i) {
+            if (tagMap[i] != INVALID_STRUCT_FIELD_IDX &&
+                containsListToArray(UnionType::getFieldType(srcUnionType, i),
+                    UnionType::getFieldType(dstType, tagMap[i]))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if (srcTypeID == LogicalTypeID::UNION || dstTypeID == LogicalTypeID::UNION) {
         return false;
     }
 
@@ -131,7 +169,24 @@ void CastArrayHelper::validateListEntry(ValueVector* inputVector, const LogicalT
         }
     } break;
     case PhysicalTypeID::STRUCT: {
-        if (inputType.getPhysicalType() == PhysicalTypeID::STRUCT) {
+        if (isUnionSpecialCast(inputType, resultType)) {
+            // Only the active member holds a value; an invalid tag is reported by the cast.
+            auto srcUnionType = getUnionSpecialCastSourceType(inputType);
+            auto tagMap = getUnionCastTagMap(srcUnionType, resultType);
+            auto structEntry = inputVector->getValue<struct_entry_t>(pos);
+            auto tagVector = StructVector::getFieldVector(inputVector, UnionType::TAG_FIELD_IDX);
+            if (tagVector->isNull(structEntry.pos)) {
+                return;
+            }
+            auto tag = tagVector->getValue<union_field_idx_t>(structEntry.pos);
+            if (tag >= tagMap.size() || tagMap[tag] == INVALID_STRUCT_FIELD_IDX) {
+                return;
+            }
+            validateListEntry(
+                StructVector::getFieldVector(inputVector, UnionType::getInternalFieldIdx(tag))
+                    .get(),
+                UnionType::getFieldType(resultType, tagMap[tag]), structEntry.pos);
+        } else if (inputType.getPhysicalType() == PhysicalTypeID::STRUCT) {
             // Fields are matched by name, as in the cast itself.
             auto fieldVectors = StructVector::getFieldVectors(inputVector);
             const auto& inputFields = StructType::getFields(inputType);

@@ -4,7 +4,8 @@ namespace riag {
 namespace planner {
 
 LogicalScanNodeTable::LogicalScanNodeTable(const LogicalScanNodeTable& other)
-    : LogicalOperator{type_}, namespaceScope{other.namespaceScope}, scanType{other.scanType},
+    : LogicalOperator{type_}, namespaceScope{other.namespaceScope},
+      namespaceScopeSources{other.namespaceScopeSources}, scanType{other.scanType},
       nodeID{other.nodeID}, nodeTableIDs{other.nodeTableIDs}, tableDBMap{other.tableDBMap},
       properties{other.properties}, propertyPredicates{copyVector(other.propertyPredicates)} {
     if (other.extraInfo != nullptr) {

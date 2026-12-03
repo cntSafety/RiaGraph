@@ -37,5 +37,9 @@ endif ()
 if (MSVC)
     target_link_libraries(riag_shell ws2_32)
 endif ()
+if (WIN32)
+    # CommandLineToArgvW: the shell reads its arguments as UTF-16 (shell_runner.cpp).
+    target_link_libraries(riag_shell shell32)
+endif ()
 
 install(TARGETS riag_shell)

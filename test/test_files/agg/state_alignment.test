@@ -1,0 +1,36 @@
+-DATASET CSV tinysnb
+
+--
+
+# Hash aggregation keeps the aggregate states in factorized-table tuples and uses them in place,
+# through typed pointers. With the columns packed, a narrow group-by key put the states after it at
+# a misaligned address (#58); UBSan with alignment checks reports every query below on that layout.
+-CASE FactorizedTableStateAlignment
+
+-LOG StatesAfterBoolKey
+-STATEMENT MATCH (a:person) RETURN a.isStudent, sum(a.age), min(a.fName), max(a.eyeSight), avg(a.age), list_sort(collect(a.ID)), count(*) ORDER BY a.isStudent
+-CHECK_ORDER
+---- 2
+False|208|Carol|5.000000|41.600000|[3,5,7,9,10]|5
+True|90|Alice|5.100000|30.000000|[0,2,8]|3
+
+-LOG Int128StatesAfterStructKey
+-STATEMENT MATCH (a:person) WITH {g: a.gender} AS k, sum(CAST(a.age AS INT128)) AS s, sum(CAST(a.age AS UINT128)) AS u, min(a.registerTime) AS t, max(a.fName) AS f RETURN k.g, s, u, t, f ORDER BY k.g
+-CHECK_ORDER
+---- 2
+1|100|100|1911-08-20 02:32:21|Elizabeth
+2|198|198|1972-07-31 13:22:30.678559|Hubert Blaine Wolfeschlegelsteinhausenbergerdorff
+
+-LOG PercentileAndHistogramAfterBoolKey
+-STATEMENT MATCH (a:person) RETURN a.isWorker, percentileDisc(a.age, 0.5), percentileCont(a.age, 0.5), histogram(a.gender) ORDER BY a.isWorker
+-CHECK_ORDER
+---- 2
+False|30|32.500000|{1.00-1.00=1, 2.00-2.00=3}
+True|20|32.500000|{1.00-1.00=2, 2.00-2.00=2}
+
+-LOG DistinctStatesAfterBoolKey
+-STATEMENT MATCH (a:person) RETURN a.isStudent, count(DISTINCT a.gender), sum(DISTINCT a.age), list_sort(collect(DISTINCT a.fName)) ORDER BY a.isStudent
+-CHECK_ORDER
+---- 2
+False|2|188|[Carol,Dan,Elizabeth,Greg,Hubert Blaine Wolfeschlegelsteinhausenbergerdorff]
+True|2|90|[Alice,Bob,Farooq]

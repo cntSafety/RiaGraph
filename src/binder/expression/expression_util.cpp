@@ -314,7 +314,8 @@ static bool compatible(const LogicalType& type, const LogicalType& target) {
         for (auto i = 0u; i < StructType::getNumFields(type); ++i) {
             const auto& field = StructType::getField(type, i);
             const auto& targetField = StructType::getField(target, i);
-            if (!StringUtils::caseInsensitiveEquals(field.getName(), targetField.getName()) ||
+            // Names compare case-sensitively, like map keys (cntSafety/RiaGraph#218).
+            if (field.getName() != targetField.getName() ||
                 !compatible(field.getType(), targetField.getType())) {
                 return false;
             }
@@ -393,8 +394,8 @@ static bool compatible(const Value& value, const LogicalType& targetType) {
             return false;
         }
         for (auto i = 0u; i < NestedVal::getChildrenSize(&value); ++i) {
-            if (!StringUtils::caseInsensitiveEquals(StructType::getField(type, i).getName(),
-                    StructType::getField(targetType, i).getName()) ||
+            if (StructType::getField(type, i).getName() !=
+                    StructType::getField(targetType, i).getName() ||
                 !compatible(*NestedVal::getChildVal(&value, i),
                     StructType::getField(targetType, i).getType())) {
                 return false;

@@ -1,0 +1,100 @@
+-DATASET CSV empty
+
+--
+
+# WITH ... ORDER BY needs no SKIP or LIMIT (#222). The order reaches what follows the WITH: a RETURN
+# without an ORDER BY of its own, and an order-sensitive aggregate such as collect().
+
+-CASE WithOrderByWithoutSkipLimit
+-CHECK_ORDER
+-STATEMENT UNWIND [3, 1, 2] AS x WITH x ORDER BY x RETURN x;
+---- 3
+1
+2
+3
+-CHECK_ORDER
+-STATEMENT UNWIND [3, 1, 2] AS x WITH x ORDER BY x DESC RETURN x;
+---- 3
+3
+2
+1
+-STATEMENT UNWIND [3, 1, 2] AS x WITH x ORDER BY x RETURN collect(x);
+---- 1
+[1,2,3]
+-STATEMENT UNWIND [3, 1, 2] AS x WITH x ORDER BY x DESC RETURN collect(x);
+---- 1
+[3,2,1]
+-STATEMENT UNWIND [{k: 3, v: 'c'}, {k: 1, v: 'a'}, {k: 2, v: 'b'}] AS p WITH p.k AS k, p.v AS v ORDER BY k RETURN collect(v);
+---- 1
+[a,b,c]
+-LOG OrderByNotProjected
+-STATEMENT UNWIND [3, 1, 2] AS x WITH x AS z ORDER BY x DESC RETURN collect(z);
+---- 1
+[3,2,1]
+-STATEMENT UNWIND [3, 1, 2] AS x WITH x, -x AS y ORDER BY y RETURN collect(x);
+---- 1
+[3,2,1]
+-LOG Where
+-STATEMENT UNWIND [3, 1, 5, 2, 4] AS x WITH x ORDER BY x WHERE x > 1 RETURN collect(x);
+---- 1
+[2,3,4,5]
+-LOG Distinct
+-STATEMENT UNWIND [3, 1, 2, 3, 1] AS x WITH DISTINCT x ORDER BY x RETURN collect(x);
+---- 1
+[1,2,3]
+-CHECK_ORDER
+-STATEMENT UNWIND [3, 1, 2, 3, 1] AS x WITH DISTINCT x ORDER BY x DESC RETURN x;
+---- 3
+3
+2
+1
+-LOG Aggregate
+-STATEMENT UNWIND [3, 1, 2, 3] AS x WITH x, count(*) AS c ORDER BY x RETURN collect([x, c]);
+---- 1
+[[1,1],[2,1],[3,2]]
+-LOG GroupedCollect
+-CHECK_ORDER
+-STATEMENT UNWIND [3, 1, 4, 2] AS x WITH x ORDER BY x DESC RETURN x % 2 AS k, collect(x) AS l ORDER BY k;
+---- 2
+0|[4,2]
+1|[3,1]
+-LOG TwoWithOrderBy
+-STATEMENT UNWIND [3, 1, 2] AS x WITH x ORDER BY x WITH x ORDER BY -x RETURN collect(x);
+---- 1
+[3,2,1]
+-LOG Constant
+-STATEMENT UNWIND [3, 1, 2] AS x WITH 1 AS one, x ORDER BY x RETURN one, collect(x);
+---- 1
+1|[1,2,3]
+-LOG CountIgnoresOrder
+-STATEMENT UNWIND [3, 1, 2] AS x WITH x ORDER BY x RETURN count(*), sum(x);
+---- 1
+3|6
+-LOG LimitAfterReturn
+-CHECK_ORDER
+-STATEMENT UNWIND [3, 1, 2] AS x WITH x ORDER BY x RETURN x LIMIT 2;
+---- 2
+1
+2
+
+# Enough rows for several morsels and threads: the order must survive the scan of the sorted rows.
+-CASE WithOrderByWithoutSkipLimitOnTable
+-STATEMENT CREATE NODE TABLE N(k INT64, v STRING, PRIMARY KEY(k));
+---- ok
+-STATEMENT COPY N FROM (UNWIND range(1, 5000) AS i RETURN (i * 7919) % 5000 + 1 AS k, concat('v', cast((i * 7919) % 5000 + 1, 'STRING')) AS v);
+---- ok
+-STATEMENT MATCH (n:N) WITH n.k AS k ORDER BY k RETURN collect(k) = list_sort(collect(k)), count(*);
+---- 1
+True|5000
+-STATEMENT MATCH (n:N) WITH n ORDER BY n.k DESC RETURN collect(n.k) = list_sort(collect(n.k), 'DESC');
+---- 1
+True
+-STATEMENT MATCH (n:N) WITH n.k AS k, n.v AS v ORDER BY v WHERE k % 2 = 0 RETURN collect(v) = list_sort(collect(v));
+---- 1
+True
+-CHECK_ORDER
+-STATEMENT MATCH (n:N) WITH n ORDER BY n.k DESC RETURN n.k LIMIT 3;
+---- 3
+5000
+4999
+4998

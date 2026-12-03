@@ -23,6 +23,27 @@ bool DirectionInfo::needFlip(RelDataDirection relDataDirection) const {
     return false;
 }
 
+// Every rel scan batch belongs to one bound node: the scan leaves the bound node vector flat at
+// it (RelTableScanState::setNodeIDVectorToFlat). Packed multi-parent batches are a ScanRelTable
+// feature this operator does not enable.
+static void removeSelfLoops(const RelTableScanState& scanState, const ValueVector* nbrVector) {
+    const auto& boundSelVector = scanState.nodeIDVector->state->getSelVector();
+    DASSERT(boundSelVector.getSelSize() == 1);
+    const auto boundNodeID = scanState.nodeIDVector->getValue<nodeID_t>(boundSelVector[0]);
+    auto& selVector = scanState.outState->getSelVectorUnsafe();
+    const auto selSize = selVector.getSelSize();
+    auto buffer = selVector.getMutableBuffer();
+    sel_t selectedSize = 0;
+    for (auto i = 0u; i < selSize; ++i) {
+        const auto pos = selVector[i];
+        buffer[selectedSize] = pos;
+        selectedSize += nbrVector->getValue<nodeID_t>(pos) != boundNodeID;
+    }
+    if (selectedSize != selSize) {
+        selVector.setToFiltered(selectedSize);
+    }
+}
+
 bool RelTableCollectionScanner::scan(main::ClientContext* context, RelTableScanState& scanState,
     const std::vector<ValueVector*>& outVectors) {
     auto transaction = Transaction::Get(*context);
@@ -43,6 +64,9 @@ bool RelTableCollectionScanner::scan(main::ClientContext* context, RelTableScanS
     while (true) {
         auto& relInfo = relInfos[currentTableIdx];
         if (relInfo.table->scan(transaction, scanState)) {
+            if (relInfo.skipSelfLoops) {
+                removeSelfLoops(scanState, outVectors[0]);
+            }
             auto& selVector = scanState.outState->getSelVector();
             if (directionVector != nullptr) {
                 for (auto i = 0u; i < selVector.getSelSize(); ++i) {

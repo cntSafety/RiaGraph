@@ -32,6 +32,9 @@ class ParameterExpression;
 namespace planner {
 class LogicalPlan;
 }
+namespace function {
+class NamespaceScopeSource;
+}
 
 namespace main {
 
@@ -69,6 +72,9 @@ struct CachedPreparedStatement {
     // re-execution and never populate or serve the physical-plan cache, since a cached
     // plan would keep serving the first execution's frozen values.
     bool hasBakedParameters = false;
+    // The read selector parameters (`IN $ns`) of the statement. Their names resolve when the
+    // plan runs; every execution validates them first, as binding validates written names.
+    std::vector<std::shared_ptr<const function::NamespaceScopeSource>> namespaceSelectorSources;
     // Catalog::getPlanVersion() the logical plan was bound against. If the catalog changed
     // (e.g. ALTER TABLE ADD) or a checkpoint renumbered column IDs since prepare, the cached
     // logical/physical plan is stale and must be rebound (see

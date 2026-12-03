@@ -558,13 +558,18 @@ uint32_t BuiltInFunctionsUtils::matchVarLengthParameters(const std::vector<Logic
 void BuiltInFunctionsUtils::validateSpecialCases(std::vector<Function*>& candidateFunctions,
     const std::string& name, const std::vector<LogicalType>& inputTypes,
     const function::function_set& set) {
-    // special case for add func
+    // special case for add func: + does not cast a typed operand to STRING, so 1 + 'x' is an error
+    // rather than '1x'. An untyped NULL or a parameter of unknown type (ANY) binds as a STRING,
+    // so NULL + 'x' is NULL (cntSafety/RiaGraph#231).
     if (name == AddFunction::name) {
         auto targetType0 = candidateFunctions[0]->parameterTypeIDs[0];
         auto targetType1 = candidateFunctions[0]->parameterTypeIDs[1];
+        auto isStringOperand = [](LogicalTypeID typeID) {
+            return typeID == LogicalTypeID::STRING || typeID == LogicalTypeID::ANY;
+        };
         auto inputType0 = inputTypes[0].getLogicalTypeID();
         auto inputType1 = inputTypes[1].getLogicalTypeID();
-        if ((inputType0 != LogicalTypeID::STRING || inputType1 != LogicalTypeID::STRING) &&
+        if ((!isStringOperand(inputType0) || !isStringOperand(inputType1)) &&
             targetType0 == LogicalTypeID::STRING && targetType1 == LogicalTypeID::STRING) {
             std::string supportedInputsString;
             for (auto& function : set) {

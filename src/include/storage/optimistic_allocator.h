@@ -23,6 +23,7 @@ public:
     PageRange allocatePageRange(common::page_idx_t numPages) override;
 
     void freePageRange(PageRange block) override;
+    bool revokeFreedPageRange(PageRange block) override;
 
     void rollback();
     void commit();

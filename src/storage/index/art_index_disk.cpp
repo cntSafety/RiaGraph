@@ -141,15 +141,15 @@ uint64_t ArtPrimaryKeyIndex::getSerializedTreeSize() const {
 void ArtPrimaryKeyIndex::checkpoint(main::ClientContext*, PageAllocator& pageAllocator,
     ShadowFile& shadowFile) {
     std::lock_guard lck{mutex};
-    hasCheckpointRollbackState = false;
     if (diskBacked) {
         return;
     }
+    // Once the tree names the range written here, a failure later in the checkpoint does not
+    // undo that: the table then counts as checkpointed, a retry may skip it, and the image the
+    // retry writes names this range, whose pages it applies from the shadow file. The old range
+    // was only good for the tree of the checkpoint before, so it is freed for good, as the
+    // replaced pages of a column chunk are.
     auto& artStorageInfo = storageInfo->cast<ArtPrimaryKeyIndexStorageInfo>();
-    checkpointRollbackTreePageRange = artStorageInfo.treePageRange;
-    checkpointRollbackTreeSize = artStorageInfo.treeSize;
-    hasCheckpointRollbackState = true;
-
     const auto treeSize = calculateSerializedTreeSize(root);
     const auto numPages = static_cast<page_idx_t>((treeSize + RIAG_PAGE_SIZE - 1) / RIAG_PAGE_SIZE);
     auto pageRange = pageAllocator.allocatePageRange(numPages);
@@ -167,19 +167,6 @@ void ArtPrimaryKeyIndex::checkpoint(main::ClientContext*, PageAllocator& pageAll
     diskTreePageRange = pageRange;
     diskTreeSize = treeSize;
     diskFileHandle = pageAllocator.getDataFH();
-}
-
-void ArtPrimaryKeyIndex::rollbackCheckpoint() {
-    std::lock_guard lck{mutex};
-    if (!hasCheckpointRollbackState) {
-        return;
-    }
-    auto& artStorageInfo = storageInfo->cast<ArtPrimaryKeyIndexStorageInfo>();
-    artStorageInfo.treePageRange = checkpointRollbackTreePageRange;
-    artStorageInfo.treeSize = checkpointRollbackTreeSize;
-    diskTreePageRange = checkpointRollbackTreePageRange;
-    diskTreeSize = checkpointRollbackTreeSize;
-    hasCheckpointRollbackState = false;
 }
 
 void ArtPrimaryKeyIndex::serialize(Serializer& serializer) const {

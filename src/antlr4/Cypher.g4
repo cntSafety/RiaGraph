@@ -35,13 +35,13 @@ oC_Statement
         | iC_NamespaceStatement;
 
 iC_NamespaceStatement
-    : CREATE SP NAMESPACE SP (iC_IfNotExists SP)? oC_SymbolicName
-    | DROP SP NAMESPACE SP (iC_IfExists SP)? oC_SymbolicName
+    : CREATE SP NAMESPACE SP (iC_IfNotExists SP)? ( oC_SymbolicName | oC_Parameter )
+    | DROP SP NAMESPACE SP (iC_IfExists SP)? ( oC_SymbolicName | oC_Parameter )
     | ALTER SP NAMESPACE SP oC_SymbolicName SP RENAME SP TO SP oC_SymbolicName
     | USE SP NAMESPACE SP iC_NamespaceList;
 
 iC_NamespaceScope
-    : IN SP iC_NamespaceList;
+    : IN SP ( iC_NamespaceList | oC_Parameter );
 
 iC_NamespaceList
     : ALL SP NAMESPACES
@@ -439,7 +439,7 @@ oC_Set
 
 oC_SetItem
     : ( oC_PropertyExpression SP? '=' SP? oC_Expression )
-    | oC_Variable SP IN SP iC_NamespaceName;
+    | oC_Variable SP IN SP ( iC_NamespaceName | oC_Parameter );
 
 oC_Delete
     : ( DETACH SP )? DELETE SP? oC_Expression ( SP? ',' SP? oC_Expression )*;

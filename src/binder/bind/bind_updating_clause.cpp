@@ -20,6 +20,7 @@
 #include "common/string_utils.h"
 #include "common/types/types.h"
 #include "common/vector/value_vector.h"
+#include "function/schema/namespace_functions.h"
 #include "main/client_context.h"
 #include "main/database_manager.h"
 #include "parser/query/updating_clause/delete_clause.h"
@@ -580,10 +581,16 @@ std::unique_ptr<BoundUpdatingClause> Binder::bindSetClause(const UpdatingClause&
         boundSetClause->addInfo(bindSetPropertyInfo(setItem.first.get(), setItem.second.get()));
     }
     for (const auto& move : setClause.getNamespaceMoves()) {
-        if (move.destination.all || move.destination.names.size() + move.destination.global != 1) {
-            throw BinderException("A namespace move requires one destination namespace.");
+        std::optional<namespace_id_t> destination;
+        if (move.destination.isParameter()) {
+            destination = bindNamespaceWriteParameter(move.destination);
+        } else {
+            if (move.destination.all ||
+                move.destination.names.size() + move.destination.global != 1) {
+                throw BinderException("A namespace move requires one destination namespace.");
+            }
+            destination = bindNamespaceSelector(move.destination).getSingleton();
         }
-        const auto target = *bindNamespaceSelector(move.destination).getSingleton();
         auto expression = expressionBinder.bindVariableExpression(move.variable);
         if (expression->expressionType != ExpressionType::PATTERN ||
             (expression->getDataType().getLogicalTypeID() != LogicalTypeID::NODE &&
@@ -592,6 +599,14 @@ std::unique_ptr<BoundUpdatingClause> Binder::bindSetClause(const UpdatingClause&
                 "Only node and relationship variables can move between namespaces.");
         }
         auto entity = std::static_pointer_cast<NodeOrRelExpression>(expression);
+        if (!destination) {
+            // A destination parameter without a value yet: this plan never runs (see
+            // bindNamespaceParameter), and the binding with the value checks the move.
+            entity->namespaceMutable = true;
+            namespaceMayMutate = true;
+            continue;
+        }
+        const auto target = *destination;
         for (auto* entry : entity->getEntries()) {
             // Entries a remote partition provider hands out have no owning catalog.
             const auto* owner = entry->getOwningCatalog();
@@ -734,6 +749,12 @@ std::unique_ptr<BoundUpdatingClause> Binder::bindDeleteClause(
             deleteNodeInfo.namespaceScope = node.namespaceDeleteScope;
             auto catalog = Catalog::Get(*clientContext);
             auto transaction = transaction::Transaction::Get(*clientContext);
+            if (node.namespaceDeleteSource && deleteType == DeleteNodeType::DETACH_DELETE) {
+                // DETACH DELETE removes the incident edges of the binding MATCH's base scope
+                // (namespace.md, section 7.3). With `IN $list` that scope is the value this
+                // binding sees, so the statement binds again for every execution.
+                deleteNodeInfo.namespaceScope = node.namespaceDeleteSource->bake(transaction);
+            }
             for (auto entry : node.getEntries()) {
                 for (auto index : catalog->getIndexEntries(transaction, entry->getTableID())) {
                     if (!index->isLoaded()) {

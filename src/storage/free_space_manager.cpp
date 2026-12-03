@@ -1,5 +1,7 @@
 #include "storage/free_space_manager.h"
 
+#include <algorithm>
+
 #include "common/serializer/deserializer.h"
 #include "common/serializer/in_mem_file_writer.h"
 #include "common/serializer/serializer.h"
@@ -52,8 +54,41 @@ void FreeSpaceManager::addUncheckpointedFreePages(PageRange entry) {
     uncheckpointedFreePageRanges.push_back(entry);
 }
 
-void FreeSpaceManager::rollbackCheckpoint() {
-    uncheckpointedFreePageRanges.clear();
+bool FreeSpaceManager::setDeferredFreePages(free_list_t entries) {
+    const auto same = std::ranges::equal(entries, deferredFreePageRanges,
+        [](const PageRange& a, const PageRange& b) {
+            return a.startPageIdx == b.startPageIdx && a.numPages == b.numPages;
+        });
+    deferredFreePageRanges = std::move(entries);
+    return !same;
+}
+
+void FreeSpaceManager::addHeldFreePages(PageRange entry) {
+    heldFreePageRanges.push_back(entry);
+}
+
+void FreeSpaceManager::releaseHeldFreePages(PageRange entry) {
+    const auto held = std::ranges::find_if(heldFreePageRanges, [&](const PageRange& range) {
+        return range.startPageIdx == entry.startPageIdx && range.numPages == entry.numPages;
+    });
+    DASSERT(held != heldFreePageRanges.end());
+    if (held != heldFreePageRanges.end()) {
+        heldFreePageRanges.erase(held);
+    }
+    addUncheckpointedFreePages(entry);
+}
+
+bool FreeSpaceManager::revokeUncheckpointedFreePages(PageRange entry) {
+    // From the back: the free to take back is one of the running checkpoint's, the latest ones.
+    const auto freed = std::ranges::find_if(uncheckpointedFreePageRanges.rbegin(),
+        uncheckpointedFreePageRanges.rend(), [&](const PageRange& range) {
+            return range.startPageIdx == entry.startPageIdx && range.numPages == entry.numPages;
+        });
+    if (freed == uncheckpointedFreePageRanges.rend()) {
+        return false;
+    }
+    uncheckpointedFreePageRanges.erase(std::next(freed).base());
+    return true;
 }
 
 // This also removes the chunk from the free space manager
@@ -146,9 +181,11 @@ static common::row_idx_t serializeUncheckpointedEntries(
 template<typename ValueProcessor>
 void FreeSpaceManager::serializeInternal(ValueProcessor& ser) const {
     // we also serialize uncheckpointed entries as serialize() may be called before
-    // finalizeCheckpoint()
+    // finalizeCheckpoint(), and the deferred and held ones, which are free in the image being
+    // written and only there (see setDeferredFreePages, addHeldFreePages)
     ser.processDebuggingInfo("page_manager");
-    const auto numEntries = getNumEntries() + uncheckpointedFreePageRanges.size();
+    const auto numEntries = getNumEntries() + uncheckpointedFreePageRanges.size() +
+                            deferredFreePageRanges.size() + heldFreePageRanges.size();
     ser.processDebuggingInfo("numEntries");
     ser.processValue(numEntries);
     ser.processDebuggingInfo("entries");
@@ -156,7 +193,13 @@ void FreeSpaceManager::serializeInternal(ValueProcessor& ser) const {
         serializeCheckpointedEntries(freeLists, ser);
     [[maybe_unused]] const auto numUncheckpointedEntries =
         serializeUncheckpointedEntries(uncheckpointedFreePageRanges, ser);
-    DASSERT(numCheckpointedEntries + numUncheckpointedEntries == numEntries);
+    [[maybe_unused]] const auto numDeferredEntries =
+        serializeUncheckpointedEntries(deferredFreePageRanges, ser);
+    [[maybe_unused]] const auto numHeldEntries =
+        serializeUncheckpointedEntries(heldFreePageRanges, ser);
+    DASSERT(
+        numCheckpointedEntries + numUncheckpointedEntries + numDeferredEntries + numHeldEntries ==
+        numEntries);
 }
 
 common::page_idx_t FreeSpaceManager::getMaxNumPagesForSerialization() const {

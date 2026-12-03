@@ -68,9 +68,21 @@ preserving the original draft's convention. This does not mean missing membershi
 Named namespaces are catalog entries with stable, unsigned 64-bit IDs. ID zero
 represents global membership internally and is not nullable. Named IDs are never
 reused within the owning catalog, including after drop/recreate and recovery.
-Namespace names follow the existing catalog identifier comparison and quoting
-rules. `GLOBAL` is reserved as a namespace name, including when quoted. A literal
-string such as `'NULL'` never denotes the global namespace.
+Namespace names are case-sensitive and are handled like labels in Cypher: a name in a
+query is an identifier matched exactly, so `red`, `Red` and `RED` are three different
+namespaces, and back-ticked it can hold any character (a backtick is doubled). The
+catalog keeps the declared spelling, which `namespace(x)`, `show_namespaces()` and
+`EXPORT DATABASE` return. Only the unquoted keyword `GLOBAL`, in any casing like every
+keyword, denotes the implicit namespace and cannot be created, dropped or renamed; a
+back-ticked `` `GLOBAL` `` or `` `global` `` is an ordinary name. A literal string such
+as `'NULL'` never denotes the global namespace. (Until 0.44, namespace names matched
+case-insensitively and `GLOBAL` was reserved even when quoted, RiaGraphDev#324. A
+database written then holds no two names that differ only in case and keeps each
+name's declared spelling, so it opens unchanged; a query that named a namespace in
+another casing now fails with "does not exist".)
+
+Table names are not handled this way yet: they still match case-insensitively, as in
+the Kuzu lineage.
 
 Namespace identity is `(owning catalog identity, namespace ID)`. Equal names in
 different databases or graphs are unrelated. Existing `USE GRAPH` and `USE <database>`
@@ -108,6 +120,12 @@ DROP NAMESPACE [IF EXISTS] <name>;
 ALTER NAMESPACE <name> RENAME TO <new-name>;
 ```
 
+The `<name>` of `CREATE NAMESPACE` and `DROP NAMESPACE` may be a parameter,
+`CREATE NAMESPACE $n`, holding the name as a `STRING`. It is read as the quoted
+identifier with that text would be, with the same errors (`NULL`, the empty string or a
+value of another type is an error too), except that the exact text `'GLOBAL'` stands
+for the keyword, as in a selector parameter (section 6.2), and is rejected. `ALTER NAMESPACE ... RENAME TO` takes identifiers only.
+
 Creating an existing namespace fails unless `IF NOT EXISTS` is present. Dropping a
 missing namespace fails unless `IF EXISTS` is present. These modifiers suppress only
 the corresponding existence error.
@@ -128,11 +146,12 @@ like `CREATE`/`DROP NAMESPACE`: visible inside its own transaction, undone by `R
 logged to the WAL and persisted by checkpoint, and refused in a read-only transaction or
 database. It operates on the namespaces of the selected native catalog only.
 
-Renaming fails if `<name>` does not exist or `<new-name>` already exists, under the
-catalog identifier comparison rules of section 3.1. As for `ALTER TABLE ... RENAME TO`,
-the current name, in any casing, already exists, and there is no `IF EXISTS` form.
-`GLOBAL` is neither a valid source nor target, in any casing and quoted or not: the
-implicit global namespace cannot be renamed, and no namespace can be renamed to it.
+Renaming fails if `<name>` does not exist or `<new-name>` already exists, both matched
+exactly (section 3.1). The current name already exists; the same name in another casing
+is a different, free name, so `ALTER NAMESPACE red RENAME TO Red` succeeds. There is no
+`IF EXISTS` form. The keyword `GLOBAL`, in any casing, is neither a valid source nor
+target: the implicit global namespace cannot be renamed, and no namespace can be renamed
+to it. A back-ticked `` `GLOBAL` `` is an ordinary name and can be either.
 The name of a dropped namespace is free and can be the target of a rename. After a
 rename, the old name is free as well: `CREATE NAMESPACE` with it creates a new identity
 with a fresh ID and no members, and nothing bound to the renamed namespace attaches to it.
@@ -158,7 +177,9 @@ CREATE REL TABLE [GROUP] [IF NOT EXISTS] <table>
 ```
 
 Here `<namespace-list>` is a nonempty comma-separated list of named identifiers
-and/or `GLOBAL`. Every named namespace must already exist. Omission means
+and/or `GLOBAL`. Every named namespace must already exist. Table policies, like
+`ALTER TABLE ... NAMESPACE`, `USE NAMESPACE` and `COPY ... IN`, take identifiers only;
+a parameter there is an error. Omission means
 `IN ALL NAMESPACES`, regardless of the session's read selection. Existing tables
 opened from a database without namespace metadata receive this policy implicitly.
 
@@ -290,6 +311,46 @@ RENAME TO team_x`, a connection that selected `team_a` keeps reading and writing
 same namespace, which `namespace(...)` now reports as `team_x`. A namespace later
 created under the name `team_a` is a different identity and is not selected.
 
+This is intended: a namespace that a connection has opened stays opened, and renaming
+it, or giving its old name to another namespace, never opens a different one behind the
+connection's back. It matters to applications that publish a new generation of data by
+swapping names, such as RiaCore. Take a connection that has run `USE NAMESPACE live`
+and prepared two statements, then a publication of the generation in `next`:
+
+```cypher
+// The reading connection, before the swap:
+USE NAMESPACE live;
+MATCH (d:Doc) RETURN namespace(d), d.title;          // prepared as P1, no IN
+MATCH (d:Doc) IN live RETURN namespace(d), d.title;  // prepared as P2, names live
+
+// The publishing connection:
+BEGIN TRANSACTION;
+ALTER NAMESPACE live RENAME TO old;
+ALTER NAMESPACE next RENAME TO live;
+COMMIT;
+```
+
+After the commit, the reading connection behaves as follows:
+
+| Statement on the reading connection | Reads | Why |
+| --- | --- | --- |
+| Any statement without `IN`, including P1 | The previous generation, which `namespace(d)` reports as `old` | The selection holds the ID that `live` resolved to when `USE NAMESPACE` ran |
+| `CREATE`/`MERGE` without `IN` | Writes into the previous generation (`old`) | The write target is the selected ID (section 7.1) |
+| P2, or any statement naming `IN live` | The new generation | Names in statement text are resolved again when the plan is rebound (section 10) |
+| A statement naming `IN next` | Error: `Namespace next does not exist.` | The name is free after the swap |
+| `USE NAMESPACE live`, between transactions | Selects the new generation | `USE NAMESPACE` resolves the name now |
+
+A consumer that wants the new generation therefore re-issues `USE NAMESPACE live` after
+the swap has committed. Because `USE NAMESPACE` is rejected inside an explicit
+transaction, it does so between transactions; P1 is rebound on its next execution,
+because the selection changed. Alternatively it can name the namespace in every
+statement (`IN live`) and not rely on a session selection. Either way, each statement
+reads one snapshot: a transaction that began before the swap committed keeps the old
+names and generations until it ends. Once the previous generation is emptied and
+dropped (`DROP NAMESPACE old`), a connection that still selects it gets the
+stale-selection error above on its next statement instead of silently reading the new
+generation; `USE NAMESPACE` recovers it.
+
 Each `MATCH` or `OPTIONAL MATCH` may override the session selection. Place `IN`
 after the complete pattern list, before `WHERE` and existing subsequent clauses:
 
@@ -321,10 +382,18 @@ RETURN a.name, b.name;
 a global-only or `team_a` scan. Optimizer rewrites must preserve this rule, including
 under `OR`, negation, parameters, and `IS NULL`. Names passed as strings to
 `namespace()` comparisons are values: an unknown name produces no match, whereas
-an unknown identifier in an `IN` or `USE NAMESPACE` clause is an error. String
-comparison retains the existing string equality rules, which may differ from
-identifier comparison. Pushdown must preserve the actual string result, including
-case, rather than resolving arbitrary string values as namespace identifiers.
+an unknown identifier in an `IN` or `USE NAMESPACE` clause is an error. Both match
+names exactly, in their declared case. Pushdown must preserve the actual string
+result rather than resolving arbitrary string values as namespace identifiers.
+
+A `WHERE` conjunct `namespace(x) = $p`, `$p = namespace(x)` or `namespace(x) IN $list`,
+with a string or string-list parameter or literal, is planned like an inline selector:
+the node scan reads only the named namespaces and the filter compares numeric IDs. The
+names are resolved each time the statement runs, so a prepared statement serves every
+value. A name selects the namespace whose name it equals exactly; `NULL`, an unknown
+name and a name in another casing select none, as the string comparison does. Since
+`namespace(x)` of a global element is `NULL`, `'GLOBAL'` selects only a namespace that
+was created with the quoted name `` `GLOBAL` ``. Under `OR` or `NOT`, or as a value, the comparison stays a string comparison.
 
 ### 6.2 Inline namespace selectors
 
@@ -340,10 +409,25 @@ selector     := namespace-list | ALL NAMESPACES
 
 Selectors use the same namespace identifiers, quoting, `GLOBAL`, and comma-separated
 lists as clause selection. They are not string literals, variables, or expressions:
-`IN n0` names the namespace `n0`, even if a query variable has that name. Parameters
-and dynamic expressions remain in `WHERE namespace(...)` predicates in this version.
+`IN n0` names the namespace `n0`, even if a query variable has that name. Dynamic
+expressions remain in `WHERE namespace(...)` predicates.
 Use `GLOBAL`, not `NULL`, for global membership. Unknown named identifiers are
 binding errors even if another restriction would make the pattern unsatisfiable.
+
+A whole selector may instead be one parameter, inline or after the pattern list:
+`MATCH (a:Person IN $ns)`, `MATCH (p:Person) IN $list`, `CREATE (:Person {id: 1} IN $ns)`.
+Its value is a `STRING` naming one namespace or, for a read selector, also a `STRING[]`
+naming several. The names are identifiers, matched exactly as a written name is
+(section 3.1); unlike in a `namespace(...)` comparison, an unknown name is an error. A
+value has no keyword form, so the exact text `'GLOBAL'` is the global namespace; any
+other casing, such as `'global'`, is an ordinary name. A namespace created with the
+quoted name `` `GLOBAL` `` is therefore not reachable through a parameter; name it in
+the statement text. The value is validated as a written selector is at binding, when the value
+arrives: an unknown or empty name, `NULL` (the value or a list element), an empty
+list, and a value of another type are errors, even if the pattern could not match.
+A parameter cannot be combined with written names or `ALL NAMESPACES` in one selector.
+A read selector parameter is resolved each time the statement runs, so one prepared
+plan serves every value and scans are pruned as for written names (section 10).
 
 ```cypher
 MATCH (a0 IN n0)-[r0 IN n1]->(a1 IN n2)-[r1 IN n3]->(a2 IN n4)
@@ -500,7 +584,8 @@ repeated occurrences of a new variable also fail. Use `SET ... IN ...` for moves
 
 Inline and outer selectors in `CREATE` or `MERGE` must each name exactly one
 namespace, including when asserting a bound entity's membership. Lists and
-`ALL NAMESPACES` are rejected in write patterns. Property updates do not change
+`ALL NAMESPACES` are rejected in write patterns; a parameter target holds a `STRING`,
+and a list value is rejected even with one element. Property updates do not change
 namespace membership. Write patterns remain subject to existing table and endpoint
 constraints; inline syntax does not bypass key checks or table membership policies.
 
@@ -518,7 +603,9 @@ SET p IN GLOBAL;
 ```
 
 `SET <node-or-relationship-variable> IN <one-namespace>` is a dedicated membership
-update. `SET p IN NULL` is not supported; use `GLOBAL` consistently with other syntax.
+update. The destination may be a `STRING` parameter, `SET p IN $ns`, validated as a
+write target parameter is (section 6.2). `SET p IN NULL` is not supported; use `GLOBAL`
+consistently with other syntax.
 An optional unmatched null variable is a no-op, consistent with property assignment.
 
 Resolve the destination and validate table membership before mutating anything.
@@ -549,7 +636,8 @@ Both forms filter bindings without narrowing the scope for incident-edge deletio
 For example, `MATCH (p:Person IN team_a) IN ALL NAMESPACES DETACH DELETE p` can
 delete incident edges across namespaces, just as the equivalent `WHERE` form can.
 `WITH` and aliases preserve that base scope; variables introduced by `CREATE` or
-`MERGE` start with their singleton target scope. This is
+`MERGE` start with their singleton target scope. A parameter base (`IN $list`) is the
+value of the execution. This is
 binding metadata, not another stored property of the entity.
 
 Inspect all incident relationships and their endpoints before deleting. If any
@@ -794,6 +882,12 @@ and membership-storage mode as plan dependencies. Rebind/remap when any dependen
 changes; an already running statement keeps its snapshot and chosen state. Use the
 existing catalog/plan-version infrastructure, with a session generation for selection
 changes. Parameter-dependent predicates are rebound or evaluated per execution.
+A read selector parameter (section 6.2) is evaluated per execution: the cached plan is
+reused, every such parameter is validated against the executing transaction's catalog
+before the plan runs, and scans resolve it for pruning. The binder checks write targets
+against table policies and indexes, so a write-target or move parameter, the name of
+`CREATE`/`DROP NAMESPACE $n`, and a parameter base that a `DETACH DELETE` depends on are
+read at binding instead, and such a statement is bound again for every execution.
 A plan bound in an earlier transaction that a concurrent schema change made stale
 is rebound and run again by the engine rather than returning an error to the caller.
 A plan bound in the transaction it runs in, explicit or auto-commit (every statement
@@ -812,7 +906,8 @@ with the same unknown-namespace error a fresh statement gets, rather than silent
 following the renamed identity; once a new namespace takes the old name, the statement
 binds to that new identity. Names that were never resolved as identifiers, such as the
 string in `namespace(p) = 'team_a'`, compare against the current name after the rename.
-A selection keeps its identities (section 6.1), and `namespace(...)` returns the new
+A selection keeps its identities (section 6.1, which also walks through a generation
+swap that combines both rules), and `namespace(...)` returns the new
 name in every transaction that starts after the rename commits, on any connection.
 Transactions that started earlier keep the name of their snapshot.
 The namespace-free plan/cache path must not be disabled to simplify implementation.
@@ -988,7 +1083,8 @@ Use existing test harnesses with meaningful end-to-end cases for:
 - Multi-scope joins; unlabeled/union patterns; optional/nested/negated predicates;
   parameter changes; repeated prepared execution before and after selection changes.
 - Inline selector placement with labels/types/properties and anonymous patterns;
-  lists, global/all and quoted names; identifier/variable distinction; repeated
+  lists, global/all and quoted names (also `` `GLOBAL` ``, and names differing only in
+  case, each selector form); identifier/variable distinction; repeated
   variables, empty intersections, optional null results, and outer/session precedence.
 - Cross-namespace endpoints; edges in a third namespace; both traversal directions;
   separate endpoint and edge selectors; recursive and shortest paths with hidden

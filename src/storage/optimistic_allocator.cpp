@@ -19,6 +19,10 @@ void OptimisticAllocator::freePageRange(PageRange block) {
     pageManager.freePageRange(block);
 }
 
+bool OptimisticAllocator::revokeFreedPageRange(PageRange block) {
+    return pageManager.revokeFreedPageRange(block);
+}
+
 void OptimisticAllocator::rollback() {
     std::unique_lock lck{mtx};
     for (const auto& entry : optimisticallyAllocatedPages) {

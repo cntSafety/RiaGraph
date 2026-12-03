@@ -20,7 +20,17 @@ std::unique_ptr<FunctionBindData> StructExtractFunctions::bindFunc(
     ExpressionUtil::validateDataType(*input.arguments[1], LogicalTypeID::STRING);
     auto key =
         input.arguments[1]->constPtrCast<LiteralExpression>()->getValue().getValue<std::string>();
-    auto fieldIdx = StructType::getFieldIdx(structType, key);
+    auto fieldIdx = INVALID_STRUCT_FIELD_IDX;
+    if (structType.getLogicalTypeID() == LogicalTypeID::UNION) {
+        // union_extract: only the members are keys, not the internal tag field that precedes them
+        // (cntSafety/RiaGraph#334).
+        auto memberIdx = UnionType::getFieldIdx(structType, key);
+        if (memberIdx != INVALID_STRUCT_FIELD_IDX) {
+            fieldIdx = UnionType::getInternalFieldIdx(memberIdx);
+        }
+    } else {
+        fieldIdx = StructType::getFieldIdx(structType, key);
+    }
     if (fieldIdx == INVALID_STRUCT_FIELD_IDX) {
         throw BinderException(std::format("Invalid struct field name: {}.", key));
     }

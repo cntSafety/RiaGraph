@@ -543,10 +543,13 @@ public:
     StructTypeInfo(const std::vector<std::string>& fieldNames,
         const std::vector<LogicalType>& fieldTypes);
 
-    bool hasField(const std::string& fieldName) const;
-    struct_field_idx_t getStructFieldIdx(std::string fieldName) const;
+    // Field names are looked up exactly when caseSensitive is set, and otherwise exactly first,
+    // then case-insensitively. StructType picks the mode from the LogicalType (see
+    // hasCaseSensitiveFieldNames in types.cpp).
+    bool hasField(const std::string& fieldName, bool caseSensitive) const;
+    struct_field_idx_t getStructFieldIdx(const std::string& fieldName, bool caseSensitive) const;
     const StructField& getStructField(struct_field_idx_t idx) const;
-    const StructField& getStructField(const std::string& fieldName) const;
+    const StructField& getStructField(const std::string& fieldName, bool caseSensitive) const;
     const std::vector<StructField>& getStructFields() const;
 
     const LogicalType& getChildType(struct_field_idx_t idx) const;
@@ -566,6 +569,7 @@ private:
 
 private:
     std::vector<StructField> fields;
+    // Exact field name -> index of its first occurrence.
     std::unordered_map<std::string, struct_field_idx_t> fieldNameToIdxMap;
 };
 

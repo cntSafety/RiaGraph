@@ -76,8 +76,10 @@ struct VectorRetentionPlan {
     // Chain nodes with version >= horizon (newest-first). Uncommitted entries qualify by
     // comparison (writer IDs sort above any horizon); none are expected post-drain.
     std::vector<VectorUpdateInfo*> kept;
-    // Newest chain node with version < horizon, or nullptr when no older node exists.
-    VectorUpdateInfo* newestBelow = nullptr;
+    // Chain nodes with version < horizon (newest-first). A reader the horizon retains reads
+    // a row of `keptRows` from the newest of them that holds the row, which need not be the
+    // newest of them all, so a vector with kept nodes retains every one.
+    std::vector<VectorUpdateInfo*> below;
     // Chunk-row coordinates (within the vector) touched by kept / below-horizon nodes.
     std::bitset<common::DEFAULT_VECTOR_CAPACITY> keptRows;
     std::bitset<common::DEFAULT_VECTOR_CAPACITY> belowRows;
@@ -124,6 +126,10 @@ public:
 
     bool hasUpdates(const transaction::Transaction* transaction, common::row_idx_t startRow,
         common::length_t numRows) const;
+    // Whether another transaction updated the row and is uncommitted or committed after
+    // `transaction` began: the write-write conflict update() raises for a second update.
+    bool hasConflictingUpdate(const transaction::Transaction* transaction, common::idx_t vectorIdx,
+        common::sel_t rowIdxInVector) const;
 
     bool isSet() const {
         std::shared_lock lock{mtx};
@@ -153,9 +159,10 @@ public:
     // writers out in between, so the captured node pointers stay valid.
     std::vector<VectorRetentionPlan> planRetention(common::transaction_t horizon) const;
     static bool plansHaveKeptNodes(const std::vector<VectorRetentionPlan>& plans);
-    // Drops every chain node that is neither kept nor the retained newest-below node of a
-    // vector with kept nodes. Prunes empty vector shells only when `exclusive` (no scan
-    // shares this object); shared owners keep their shells so in-flight scans never observe
+    // Drops every chain node that is neither kept nor a below-horizon node of a vector with
+    // kept nodes. Prunes the trailing empty vector shells only when `exclusive` (no scan
+    // shares this object; a shell before a kept chain stays, as the position of a chain is its
+    // vector index); shared owners keep their shells so in-flight scans never observe
     // structural churn. Content removal is safe either way: every dropped node is older
     // than the horizon, hence invisible to every live scan (startTS >= horizon).
     void dropUnretainedNodes(const std::vector<VectorRetentionPlan>& plans, bool exclusive);

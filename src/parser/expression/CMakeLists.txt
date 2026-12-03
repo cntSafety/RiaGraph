@@ -5,6 +5,7 @@ add_library(riag_parser_expression
         parsed_expression_visitor.cpp
         parsed_function_expression.cpp
         parsed_property_expression.cpp
+        parsed_subquery_expression.cpp
         parsed_variable_expression.cpp)
 
 set(ALL_OBJECT_FILES

@@ -60,9 +60,17 @@ static bool isAnyGraphNodePattern(const NodeOrRelExpression& pattern,
 
 std::unique_ptr<BoundReadingClause> Binder::bindMatchClause(const ReadingClause& readingClause) {
     auto& matchClause = readingClause.constCast<MatchClause>();
-    namespaceReadBase = matchClause.getNamespaceSelector() ?
-                            bindNamespaceSelector(*matchClause.getNamespaceSelector()) :
-                            clientContext->getNamespaceSelection();
+    const auto& selector = matchClause.getNamespaceSelector();
+    namespaceReadBaseSource = nullptr;
+    if (selector && selector->isParameter()) {
+        // `IN $list` replaces the session selection as written names do; its names arrive
+        // with each execution.
+        namespaceReadBase = NamespaceSet{};
+        namespaceReadBaseSource = bindNamespaceReadSource(*selector);
+    } else {
+        namespaceReadBase =
+            selector ? bindNamespaceSelector(*selector) : clientContext->getNamespaceSelection();
+    }
     auto boundGraphPattern = bindGraphPattern(matchClause.getPatternElementsRef());
     if (matchClause.hasWherePredicate()) {
         boundGraphPattern.where = expressionBinder.combineBooleanExpressions(ExpressionType::AND,

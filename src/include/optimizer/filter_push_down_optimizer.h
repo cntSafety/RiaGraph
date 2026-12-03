@@ -65,6 +65,8 @@ private:
     // Collect predicates in FILTER
     std::shared_ptr<planner::LogicalOperator> visitFilterReplace(
         const std::shared_ptr<planner::LogicalOperator>& op);
+    void addFilterPredicate(const std::shared_ptr<binder::Expression>& predicate,
+        const planner::Schema& inputSchema);
     // Push primary key lookup into CROSS_PRODUCT
     // E.g.
     //      Filter(a.ID=b.ID)

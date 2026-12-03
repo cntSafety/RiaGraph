@@ -25,8 +25,7 @@ std::unique_ptr<UpdatingClause> Transformer::transformUpdatingClause(
 std::unique_ptr<UpdatingClause> Transformer::transformCreate(CypherParser::OC_CreateContext& ctx) {
     auto result = std::make_unique<InsertClause>(transformPattern(*ctx.oC_Pattern()));
     if (ctx.iC_NamespaceScope()) {
-        result->setNamespaceSelector(
-            transformNamespaceList(*ctx.iC_NamespaceScope()->iC_NamespaceList()));
+        result->setNamespaceSelector(transformNamespaceScope(*ctx.iC_NamespaceScope()));
     }
     return result;
 }
@@ -34,13 +33,12 @@ std::unique_ptr<UpdatingClause> Transformer::transformCreate(CypherParser::OC_Cr
 std::unique_ptr<UpdatingClause> Transformer::transformMerge(CypherParser::OC_MergeContext& ctx) {
     auto mergeClause = std::make_unique<MergeClause>(transformPattern(*ctx.oC_Pattern()));
     if (ctx.iC_NamespaceScope()) {
-        mergeClause->setNamespaceSelector(
-            transformNamespaceList(*ctx.iC_NamespaceScope()->iC_NamespaceList()));
+        mergeClause->setNamespaceSelector(transformNamespaceScope(*ctx.iC_NamespaceScope()));
     }
     for (auto& mergeActionCtx : ctx.oC_MergeAction()) {
         if (mergeActionCtx->MATCH()) {
             for (auto& setItemCtx : mergeActionCtx->oC_Set()->oC_SetItem()) {
-                if (setItemCtx->iC_NamespaceName()) {
+                if (setItemCtx->oC_Variable()) {
                     mergeClause->addOnMatchNamespaceMove(transformNamespaceMove(*setItemCtx));
                 } else {
                     mergeClause->addOnMatchSetItems(transformSetItem(*setItemCtx));
@@ -48,7 +46,7 @@ std::unique_ptr<UpdatingClause> Transformer::transformMerge(CypherParser::OC_Mer
             }
         } else {
             for (auto& setItemCtx : mergeActionCtx->oC_Set()->oC_SetItem()) {
-                if (setItemCtx->iC_NamespaceName()) {
+                if (setItemCtx->oC_Variable()) {
                     mergeClause->addOnCreateNamespaceMove(transformNamespaceMove(*setItemCtx));
                 } else {
                     mergeClause->addOnCreateSetItems(transformSetItem(*setItemCtx));
@@ -71,7 +69,7 @@ std::unique_ptr<UpdatingClause> Transformer::transformSet(CypherParser::OC_SetCo
         }
     } else {
         for (auto& setItem : ctx.oC_SetItem()) {
-            if (setItem->iC_NamespaceName()) {
+            if (setItem->oC_Variable()) {
                 setClause->addNamespaceMove(transformNamespaceMove(*setItem));
             } else {
                 setClause->addSetItem(transformSetItem(*setItem));
@@ -89,7 +87,9 @@ parsed_expr_pair Transformer::transformSetItem(CypherParser::OC_SetItemContext& 
 NamespaceMove Transformer::transformNamespaceMove(CypherParser::OC_SetItemContext& ctx) {
     NamespaceSelector destination;
     auto* name = ctx.iC_NamespaceName();
-    if (name->GLOBAL()) {
+    if (ctx.oC_Parameter()) {
+        destination.parameter = transformParameterName(*ctx.oC_Parameter());
+    } else if (name->GLOBAL()) {
         destination.global = true;
     } else {
         destination.names.push_back(transformSymbolicName(*name->oC_SymbolicName()));

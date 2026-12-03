@@ -22,7 +22,24 @@ namespace transaction {
 class Transaction;
 } // namespace transaction
 
-using CatalogEntrySet = common::case_insensitive_map_t<catalog::CatalogEntry*>;
+namespace catalog {
+// A catalog set matches entry names case-insensitively (tables, sequences, types, ...), except the
+// set of namespace definitions, whose names match exactly (CatalogSet::matchNamesExactly). The
+// mode is state of the map's hash and equality, so a copy of the map keeps it.
+struct RIAG_API CatalogEntryNameHash {
+    bool exact = false;
+    uint64_t operator()(const std::string& name) const;
+};
+struct RIAG_API CatalogEntryNameEquality {
+    bool exact = false;
+    bool operator()(const std::string& lhs, const std::string& rhs) const;
+};
+template<typename T>
+using catalog_entry_map_t =
+    std::unordered_map<std::string, T, CatalogEntryNameHash, CatalogEntryNameEquality>;
+} // namespace catalog
+
+using CatalogEntrySet = catalog::catalog_entry_map_t<catalog::CatalogEntry*>;
 
 namespace catalog {
 class Catalog;
@@ -58,6 +75,9 @@ public:
     // Optional numeric access to namespace policy/membership MVCC chains. Other
     // catalog sets retain their existing lookup path and allocate no directory.
     void enableNamespaceLookup();
+    // Entry names of this set match exactly instead of case-insensitively. Namespace names are
+    // case-sensitive, as labels are in Cypher (RiaGraphDev#324). Only for an empty set.
+    void matchNamesExactly();
     CatalogEntry* getNamespaceEntry(const transaction::Transaction* transaction,
         common::table_id_t tableID, uint64_t groupIndex = common::INVALID_ROW_IDX);
     std::vector<uint64_t> getNamespaceGroupIndices(common::table_id_t tableID) const;
@@ -69,7 +89,7 @@ public:
         const transaction::Transaction* snapshotTxn) const;
     static std::unique_ptr<CatalogSet> deserialize(common::Deserializer& deserializer);
     static std::unique_ptr<CatalogSet> deserialize(Catalog* catalog,
-        common::Deserializer& deserializer);
+        common::Deserializer& deserializer, bool exactNames = false);
 
     Catalog* getCatalog() const { return catalog; }
     std::string getOwnerCatalogName() const;
@@ -132,7 +152,7 @@ private:
     mutable std::shared_mutex mtx;
     Catalog* catalog = nullptr;
     common::oid_t nextOID = 0;
-    common::case_insensitive_map_t<std::unique_ptr<CatalogEntry>> entries;
+    catalog_entry_map_t<std::unique_ptr<CatalogEntry>> entries;
     std::unique_ptr<NamespaceLookup> namespaceLookup;
 };
 

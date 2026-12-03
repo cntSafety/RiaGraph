@@ -195,10 +195,25 @@
 #include "utf8proc_wrapper.h"
 
 #ifdef _WIN32
+#include "common/windows_utils.h"
+
 #define REDIS_NOTUSED(V) ((void)V)
 #endif
 
 using namespace riag::utf8proc;
+
+#ifdef _WIN32
+// The history path is UTF-8, as every path in RiaGraph, but the narrow fopen and chmod read it
+// in the ANSI code page on Windows: a non-ASCII home directory or --path_history named another
+// file (RiaGraphDev#225). An empty result opens nothing, like a path that does not exist.
+static std::wstring historyPathToWide(const char* filename) {
+    try {
+        return riag::common::WindowsUtils::utf8ToUnicode(filename);
+    } catch (...) {
+        return std::wstring();
+    }
+}
+#endif
 
 #define LINENOISE_DEFAULT_HISTORY_MAX_LEN 1000
 #define LINENOISE_HISTORY_NEXT 0
@@ -586,8 +601,9 @@ int linenoiseHistorySetMaxLen(int len) {
  * otherwise -1 is returned. */
 int linenoiseHistorySave(const char* filename) {
 #ifdef _WIN32
+    const auto widePath = historyPathToWide(filename);
     long old_umask = umask(_S_IREAD | _S_IWRITE);
-    FILE* fp = fopen(filename, "wb");
+    FILE* fp = _wfopen(widePath.c_str(), L"wb");
 #else
     mode_t old_umask = umask(S_IXUSR | S_IRWXG | S_IRWXO);
     FILE* fp = fopen(filename, "w");
@@ -598,7 +614,7 @@ int linenoiseHistorySave(const char* filename) {
     if (fp == NULL)
         return -1;
 #ifdef _WIN32
-    chmod(filename, _S_IREAD | _S_IWRITE);
+    _wchmod(widePath.c_str(), _S_IREAD | _S_IWRITE);
 #else
     chmod(filename, S_IRUSR | S_IWUSR);
 #endif
@@ -614,7 +630,11 @@ int linenoiseHistorySave(const char* filename) {
  * If the file exists and the operation succeeded 0 is returned, otherwise
  * on error -1 is returned. */
 int linenoiseHistoryLoad(const char* filename) {
+#ifdef _WIN32
+    FILE* fp = _wfopen(historyPathToWide(filename).c_str(), L"r");
+#else
     FILE* fp = fopen(filename, "r");
+#endif
     char buf[LINENOISE_MAX_LINE + 1];
     buf[LINENOISE_MAX_LINE] = '\0';
 

@@ -62,6 +62,8 @@ struct HashJoinBuildInfo {
     std::vector<common::FStateType> fStateTypes;
     std::vector<DataPos> payloadsPos;
     FactorizedTableSchema tableSchema;
+    // See LogicalHashJoin::setMatchNullKeys.
+    bool matchNullKeys = false;
 
     HashJoinBuildInfo(std::vector<DataPos> keysPos, std::vector<common::FStateType> fStateTypes,
         std::vector<DataPos> payloadsPos, FactorizedTableSchema tableSchema)
@@ -74,7 +76,7 @@ struct HashJoinBuildInfo {
 private:
     HashJoinBuildInfo(const HashJoinBuildInfo& other)
         : keysPos{other.keysPos}, fStateTypes{other.fStateTypes}, payloadsPos{other.payloadsPos},
-          tableSchema{other.tableSchema.copy()} {}
+          tableSchema{other.tableSchema.copy()}, matchNullKeys{other.matchNullKeys} {}
 };
 
 class HashJoinBuild : public Sink {

@@ -161,6 +161,11 @@ bool ColumnChunk::hasUpdates(const Transaction* transaction, row_idx_t startRow,
     return updateInfo->hasUpdates(transaction, startRow, numRows);
 }
 
+bool ColumnChunk::hasConflictingUpdate(const Transaction* transaction, row_idx_t rowInChunk) const {
+    return updateInfo->hasConflictingUpdate(transaction, rowInChunk / DEFAULT_VECTOR_CAPACITY,
+        rowInChunk % DEFAULT_VECTOR_CAPACITY);
+}
+
 void ColumnChunk::lookup(const Transaction* transaction, const ChunkState& state,
     offset_t rowInChunk, ValueVector& output, sel_t posInOutputVector) const {
     switch (getResidencyState()) {
@@ -400,11 +405,11 @@ void ColumnChunk::transplantRetainedUpdates(const ColumnChunk& src, row_idx_t ro
         if (!plan.hasKept()) {
             continue;
         }
-        // Oldest-first so each staged node lands above the previous one: the retained
-        // below-horizon node first, then the synthetic horizon base (via the splicing
-        // insert, never a prepend), then the kept nodes oldest-first.
-        if (plan.newestBelow != nullptr) {
-            copyNodeRows(plan.newestBelow, plan.vectorIdx);
+        // Every below-horizon node, then the synthetic horizon base, then the kept nodes.
+        // Staging links each node at the position its version gives it, so the order here
+        // does not decide the chain order.
+        for (const auto* below : plan.below) {
+            copyNodeRows(below, plan.vectorIdx);
         }
         auto synthetic = plan.keptRows & ~plan.belowRows;
         // Rows whose kept update sits exactly at the horizon need no synthetic base: the

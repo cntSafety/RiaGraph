@@ -15,6 +15,9 @@ class TableCatalogEntry;
 namespace main {
 class ClientContext;
 }
+namespace function {
+class NamespaceScopeSource;
+}
 namespace binder {
 
 class RIAG_API NodeOrRelExpression : public Expression {
@@ -81,6 +84,8 @@ public:
     common::namespace_id_t namespaceWriteTarget = common::GLOBAL_NAMESPACE_ID;
     bool namespaceMutable = false;
     common::NamespaceSet namespaceDeleteScope;
+    // The base scope's parameter, when the binding MATCH selected `IN $list`.
+    std::shared_ptr<const function::NamespaceScopeSource> namespaceDeleteSource;
 
     // Label expression
     void setLabelExpression(std::shared_ptr<Expression> expression) {

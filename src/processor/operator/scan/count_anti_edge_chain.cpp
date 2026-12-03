@@ -21,21 +21,26 @@ struct DirAdjacency {
     std::vector<offset_t> nbrs;
 };
 
-// The CSR directions scanned for an extend in the given direction. A BOTH extend enumerates
-// the FWD rows followed by the BWD rows of each bound node (no dedup), matching LogicalExtend.
+// The adjacency lists over the mid node table: the FWD rows, the BWD rows, and the BWD rows
+// that are not self-loops.
+enum class AdjList : uint8_t { OUT, IN, IN_WITHOUT_SELF_LOOPS };
+
+// The lists an extend in the given direction enumerates. A BOTH extend enumerates the FWD rows
+// followed by the BWD rows of each bound node, without the BWD copy of a self-loop: a self-loop
+// is one relationship and matches an undirected pattern once, as in LogicalExtend (#188).
 struct DirComponents {
-    RelDataDirection dirs[2];
+    AdjList lists[2];
     uint8_t numDirs;
 };
 
 DirComponents componentsOf(ExtendDirection dir) {
     switch (dir) {
     case ExtendDirection::FWD:
-        return {{RelDataDirection::FWD}, 1};
+        return {{AdjList::OUT}, 1};
     case ExtendDirection::BWD:
-        return {{RelDataDirection::BWD}, 1};
+        return {{AdjList::IN}, 1};
     case ExtendDirection::BOTH:
-        return {{RelDataDirection::FWD, RelDataDirection::BWD}, 2};
+        return {{AdjList::OUT, AdjList::IN_WITHOUT_SELF_LOOPS}, 2};
     default:
         UNREACHABLE_CODE;
     }
@@ -173,9 +178,10 @@ bool CountAntiEdgeChain::getNextTuplesInternal(ExecutionContext* context) {
     // Step 2: directional adjacency of the anti-edge rel over the mid node table. outAdj[v]
     // holds the FWD rows with src=v; inAdj[v] holds the BWD rows with dst=v. All enumeration
     // below is row-level: a BOTH hop enumerates the FWD rows followed by the BWD rows of each
-    // bound node (no dedup), matching the extend operator's semantics.
+    // bound node, self-loops once, matching the extend operator's semantics.
     DirAdjacency outAdj;
     DirAdjacency inAdj;
+    DirAdjacency inAdjWithoutSelfLoops;
     outAdj.offsets.assign(midVecSize + 1, 0);
     inAdj.offsets.assign(midVecSize + 1, 0);
     auto scanPairs = [&](RelDataDirection dir, auto&& callback) {
@@ -201,14 +207,33 @@ bool CountAntiEdgeChain::getNextTuplesInternal(ExecutionContext* context) {
         scanPairs(RelDataDirection::BWD,
             [&](offset_t u, offset_t v) { inAdj.nbrs[inCursor[u]++] = v; });
     }
-    const auto& listFor = [&](RelDataDirection dir) -> const DirAdjacency& {
-        return dir == RelDataDirection::FWD ? outAdj : inAdj;
+    inAdjWithoutSelfLoops.offsets.assign(midVecSize + 1, 0);
+    inAdjWithoutSelfLoops.nbrs.reserve(inAdj.nbrs.size());
+    for (auto v = 0u; v < midVecSize; ++v) {
+        for (auto i = inAdj.offsets[v]; i < inAdj.offsets[v + 1]; ++i) {
+            if (inAdj.nbrs[i] != v) {
+                inAdjWithoutSelfLoops.nbrs.push_back(inAdj.nbrs[i]);
+            }
+        }
+        inAdjWithoutSelfLoops.offsets[v + 1] = inAdjWithoutSelfLoops.nbrs.size();
+    }
+    const auto& listFor = [&](AdjList list) -> const DirAdjacency& {
+        switch (list) {
+        case AdjList::OUT:
+            return outAdj;
+        case AdjList::IN:
+            return inAdj;
+        case AdjList::IN_WITHOUT_SELF_LOOPS:
+            return inAdjWithoutSelfLoops;
+        default:
+            UNREACHABLE_CODE;
+        }
     };
     const auto degreeOf = [&](ExtendDirection dir, offset_t v) -> offset_t {
         offset_t deg = 0;
         const auto components = componentsOf(dir);
         for (auto ci = 0u; ci < components.numDirs; ++ci) {
-            const auto& lst = listFor(components.dirs[ci]);
+            const auto& lst = listFor(components.lists[ci]);
             deg += lst.offsets[v + 1] - lst.offsets[v];
         }
         return deg;
@@ -220,7 +245,7 @@ bool CountAntiEdgeChain::getNextTuplesInternal(ExecutionContext* context) {
     {
         const auto n2Components = componentsOf(chainN2Dir);
         for (auto ci = 0u; ci < n2Components.numDirs; ++ci) {
-            const auto& lst = listFor(n2Components.dirs[ci]);
+            const auto& lst = listFor(n2Components.lists[ci]);
             for (auto v = 0u; v < offsetUpper; ++v) {
                 const auto degN0 = degreeOf(chainN0Dir, v);
                 if (degN0 == 0) {
@@ -260,7 +285,7 @@ bool CountAntiEdgeChain::getNextTuplesInternal(ExecutionContext* context) {
         for (auto v = 0u; v < offsetUpper; ++v) {
             ++pass;
             for (auto ci = 0u; ci < n2Components.numDirs; ++ci) {
-                const auto& lst = listFor(n2Components.dirs[ci]);
+                const auto& lst = listFor(n2Components.lists[ci]);
                 for (auto i = lst.offsets[v]; i < lst.offsets[v + 1]; ++i) {
                     const auto p = lst.nbrs[i];
                     if (stampPass[p] != pass) {
@@ -271,7 +296,7 @@ bool CountAntiEdgeChain::getNextTuplesInternal(ExecutionContext* context) {
                 }
             }
             for (auto ci = 0u; ci < n0Components.numDirs; ++ci) {
-                const auto& lst = listFor(n0Components.dirs[ci]);
+                const auto& lst = listFor(n0Components.lists[ci]);
                 for (auto i = lst.offsets[v]; i < lst.offsets[v + 1]; ++i) {
                     const auto p = lst.nbrs[i];
                     if (stampPass[p] == pass && !hasSelfLoop[p]) {
@@ -316,7 +341,7 @@ bool CountAntiEdgeChain::getNextTuplesInternal(ExecutionContext* context) {
             // out lists (BOTH anti-edge) or via duplicate rows.
             ++partnerPassEpoch;
             for (auto ci = 0u; ci < revN2Components.numDirs; ++ci) {
-                const auto& lst = listFor(revN2Components.dirs[ci]);
+                const auto& lst = listFor(revN2Components.lists[ci]);
                 for (auto i = lst.offsets[n2]; i < lst.offsets[n2 + 1]; ++i) {
                     const auto x = lst.nbrs[i];
                     if (stampPass[x] != pass) {
@@ -327,7 +352,7 @@ bool CountAntiEdgeChain::getNextTuplesInternal(ExecutionContext* context) {
                 }
             }
             for (auto ci = 0u; ci < partnerComponents.numDirs; ++ci) {
-                const auto& partners = listFor(partnerComponents.dirs[ci]);
+                const auto& partners = listFor(partnerComponents.lists[ci]);
                 for (auto i = partners.offsets[n2]; i < partners.offsets[n2 + 1]; ++i) {
                     const auto n0 = partners.nbrs[i];
                     if (partnerPass[n0] == partnerPassEpoch) {
@@ -336,7 +361,7 @@ bool CountAntiEdgeChain::getNextTuplesInternal(ExecutionContext* context) {
                     partnerPass[n0] = partnerPassEpoch;
                     int64_t numPaths = 0;
                     for (auto cj = 0u; cj < revN0Components.numDirs; ++cj) {
-                        const auto& lst = listFor(revN0Components.dirs[cj]);
+                        const auto& lst = listFor(revN0Components.lists[cj]);
                         for (auto j = lst.offsets[n0]; j < lst.offsets[n0 + 1]; ++j) {
                             const auto x = lst.nbrs[j];
                             if (stampPass[x] == pass) {

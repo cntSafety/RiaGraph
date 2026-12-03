@@ -117,6 +117,22 @@ NamespaceSelector Transformer::transformNamespaceList(CypherParser::IC_Namespace
     return selector;
 }
 
+NamespaceSelector Transformer::transformNamespaceScope(
+    CypherParser::IC_NamespaceScopeContext& ctx) {
+    if (ctx.oC_Parameter()) {
+        NamespaceSelector selector;
+        selector.parameter = transformParameterName(*ctx.oC_Parameter());
+        return selector;
+    }
+    return transformNamespaceList(*ctx.iC_NamespaceList());
+}
+
+std::string Transformer::transformParameterName(CypherParser::OC_ParameterContext& ctx) {
+    // As transformParameterExpression names a parameter.
+    return ctx.oC_SymbolicName() ? ctx.oC_SymbolicName()->getText() :
+                                   ctx.DecimalInteger()->getText();
+}
+
 std::unique_ptr<Statement> Transformer::transformNamespaceStatement(
     CypherParser::IC_NamespaceStatementContext& ctx) {
     const auto action = ctx.CREATE() ? NamespaceAction::CREATE :
@@ -125,11 +141,21 @@ std::unique_ptr<Statement> Transformer::transformNamespaceStatement(
                                        NamespaceAction::USE;
     auto result = std::make_unique<NamespaceStatement>(action);
     const auto names = ctx.oC_SymbolicName();
+    // The keyword GLOBAL parses as a symbolic name here (a non-reserved keyword); quoted, the
+    // same text is an EscapedSymbolicName and names an ordinary namespace.
+    const auto isGlobal = [](CypherParser::OC_SymbolicNameContext& name) {
+        return name.iC_NonReservedKeywords() && name.iC_NonReservedKeywords()->GLOBAL();
+    };
     if (!names.empty()) {
         result->name = transformSymbolicName(*names[0]);
+        result->nameIsGlobal = isGlobal(*names[0]);
     }
     if (names.size() > 1) {
         result->newName = transformSymbolicName(*names[1]);
+        result->newNameIsGlobal = isGlobal(*names[1]);
+    }
+    if (ctx.oC_Parameter()) {
+        result->nameParameter = transformParameterName(*ctx.oC_Parameter());
     }
     result->ifExists = ctx.iC_IfExists() != nullptr || ctx.iC_IfNotExists() != nullptr;
     if (ctx.iC_NamespaceList()) {

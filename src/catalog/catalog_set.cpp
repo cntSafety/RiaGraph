@@ -12,6 +12,7 @@
 #include "common/assert.h"
 #include "common/exception/catalog.h"
 #include "common/serializer/deserializer.h"
+#include "common/string_utils.h"
 #include "transaction/transaction.h"
 #include <format>
 
@@ -20,6 +21,14 @@ using namespace riag::transaction;
 
 namespace riag {
 namespace catalog {
+
+uint64_t CatalogEntryNameHash::operator()(const std::string& name) const {
+    return exact ? std::hash<std::string>{}(name) : StringUtils::caseInsensitiveHash(name);
+}
+
+bool CatalogEntryNameEquality::operator()(const std::string& lhs, const std::string& rhs) const {
+    return exact ? lhs == rhs : StringUtils::caseInsensitiveEquals(lhs, rhs);
+}
 
 CatalogSet::CatalogSet(bool isInternal) {
     if (isInternal) {
@@ -175,6 +184,12 @@ void CatalogSet::enableNamespaceLookup() {
     for (const auto& [_, entry] : entries) {
         indexNamespaceEntryNoLock(entry.get());
     }
+}
+
+void CatalogSet::matchNamesExactly() {
+    std::unique_lock lock{mtx};
+    DASSERT(entries.empty());
+    entries = decltype(entries)(0, CatalogEntryNameHash{true}, CatalogEntryNameEquality{true});
 }
 
 void CatalogSet::indexNamespaceEntryNoLock(CatalogEntry* entry) {
@@ -438,8 +453,9 @@ void CatalogSet::alterTableEntry(Transaction* transaction, const binder::BoundAl
 }
 
 CatalogEntrySet CatalogSet::getEntries(const Transaction* transaction) {
-    CatalogEntrySet result;
     std::shared_lock lck{mtx};
+    // Keyed as this set is: names of namespace definitions that differ only in case stay apart.
+    CatalogEntrySet result(entries.size(), entries.hash_function(), entries.key_eq());
     for (auto& [name, entry] : entries) {
         auto currentEntry = traverseVersionChainsForTransactionNoLock(transaction, entry.get());
         if (!currentEntry || currentEntry->isDeleted()) {
@@ -531,10 +547,17 @@ std::unique_ptr<CatalogSet> CatalogSet::deserialize(Deserializer& deserializer) 
     return deserialize(nullptr, deserializer);
 }
 
-std::unique_ptr<CatalogSet> CatalogSet::deserialize(Catalog* catalog, Deserializer& deserializer) {
+std::unique_ptr<CatalogSet> CatalogSet::deserialize(Catalog* catalog, Deserializer& deserializer,
+    bool exactNames) {
     std::string debuggingInfo;
     auto catalogSet = std::make_unique<CatalogSet>();
     catalogSet->catalog = catalog;
+    // Before the entries are placed: in a case-insensitive map, two names that differ only in
+    // case would be taken for versions of one entry. The stored names are unchanged; a file
+    // written while namespace names matched case-insensitively holds no two such names.
+    if (exactNames) {
+        catalogSet->matchNamesExactly();
+    }
     deserializer.validateDebuggingInfo(debuggingInfo, "nextOID");
     deserializer.deserializeValue<oid_t>(catalogSet->nextOID);
     uint64_t numEntries = 0;

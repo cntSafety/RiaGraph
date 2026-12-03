@@ -60,12 +60,16 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+# The Alpine release is pinned (it was alpine:latest), so a new Alpine, with a
+# new compiler, musl and package set, arrives as a change here and not
+# unannounced. Dependabot does not see container images in workflows: bump all
+# four together by hand, and the clang-format one in ci-workflow.yml with them.
 jobs:
   sanity-checks:
     name: sanity checks
     runs-on: ubuntu-24.04
     container:
-      image: alpine:latest
+      image: alpine:3.24
     steps:
       - name: Install dependencies
         run: apk add --no-cache bash git python3
@@ -87,7 +91,7 @@ jobs:
 
           git config --system --add safe.directory "$GITHUB_WORKSPACE"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Check source headers for include guards
         run: ./scripts/check-include-guards.sh src/include
@@ -114,7 +118,7 @@ jobs:
   clang-format:
     runs-on: ubuntu-24.04
     container:
-      image: alpine:latest
+      image: alpine:3.24
     steps:
       - name: Install clang-format dependencies
         run: apk add --no-cache git python3 clang18-extra-tools
@@ -136,7 +140,7 @@ jobs:
 
           git config --system --add safe.directory "$GITHUB_WORKSPACE"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name }}
           ref: ${{ github.event.pull_request.head.ref }}
@@ -148,7 +152,7 @@ jobs:
     name: minimal test
     runs-on: ubuntu-latest
     container:
-      image: alpine:latest
+      image: alpine:3.24
     needs: [ sanity-checks ]
     env:
       GEN: Ninja
@@ -183,7 +187,7 @@ jobs:
           git config --system --add safe.directory "$GITHUB_WORKSPACE"
           su-exec "$RUNNER_USER:$RUNNER_GROUP" env HOME="$RUNNER_HOME" git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Fix workspace ownership for non-root user
         run: chown -R "$(id -u "$RUN_AS_USER")":"$(id -g "$RUN_AS_USER")" "$GITHUB_WORKSPACE"
@@ -192,7 +196,7 @@ jobs:
         run: su-exec "$RUN_AS_USER:$RUN_AS_GROUP" env HOME="$RUN_AS_HOME" sh -lc 'git submodule update --init dataset benchmark' # needed for demo db
 
       - name: Setup ccache
-        uses: hendrikmuhs/ccache-action@v1.2
+        uses: hendrikmuhs/ccache-action@dbeefd73e8e2ffc1bbc412570072735eb4db3607 # v1.2.25
         with:
           key: minimal-test-${{ runner.os }}-${{ github.ref }}
           max-size: 2G
@@ -235,7 +239,7 @@ jobs:
     if: ${{ vars.RIAG_EXTENSIONS_PORTED == 'true' }}
     runs-on: ubuntu-latest
     container:
-      image: alpine:latest
+      image: alpine:3.24
     env:
       GEN: Ninja
       EXTRA_CMAKE_FLAGS: -DOPENSSL_ROOT_DIR=/usr/lib/openssl3 -DOPENSSL_INCLUDE_DIR=/usr/include/openssl3 -DOPENSSL_CRYPTO_LIBRARY=/usr/lib/openssl3/libcrypto.so -DOPENSSL_SSL_LIBRARY=/usr/lib/openssl3/libssl.so
@@ -280,7 +284,7 @@ jobs:
           git config --system --add safe.directory "$GITHUB_WORKSPACE"
           su-exec "$RUNNER_USER:$RUNNER_GROUP" env HOME="$RUNNER_HOME" git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Fix workspace ownership for non-root user
         run: chown -R "$(id -u "$RUN_AS_USER")":"$(id -g "$RUN_AS_USER")" "$GITHUB_WORKSPACE"
@@ -289,7 +293,7 @@ jobs:
         run: su-exec "$RUN_AS_USER:$RUN_AS_GROUP" env HOME="$RUN_AS_HOME" sh -lc 'git submodule update --init extension dataset benchmark'
 
       - name: Setup ccache
-        uses: hendrikmuhs/ccache-action@v1.2
+        uses: hendrikmuhs/ccache-action@dbeefd73e8e2ffc1bbc412570072735eb4db3607 # v1.2.25
         with:
           key: minimal-extension-test-${{ runner.os }}-${{ github.ref }}
           max-size: 2G

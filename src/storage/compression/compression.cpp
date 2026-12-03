@@ -1222,6 +1222,27 @@ bool StorageValue::gt(const StorageValue& other, common::PhysicalTypeID type) co
     }
 }
 
+static bool isNaN(const StorageValue& value, PhysicalTypeID type) {
+    return (type == PhysicalTypeID::FLOAT || type == PhysicalTypeID::DOUBLE) &&
+           std::isnan(value.floatVal);
+}
+
+bool StorageValue::lowersMin(const StorageValue& min, const StorageValue& value,
+    PhysicalTypeID type) {
+    if (isNaN(value, type)) {
+        return false;
+    }
+    return isNaN(min, type) || min.gt(value, type);
+}
+
+bool StorageValue::raisesMax(const StorageValue& max, const StorageValue& value,
+    PhysicalTypeID type) {
+    if (isNaN(value, type)) {
+        return false;
+    }
+    return isNaN(max, type) || value.gt(max, type);
+}
+
 std::pair<std::optional<StorageValue>, std::optional<StorageValue>> getMinMaxStorageValue(
     const uint8_t* data, uint64_t offset, uint64_t numValues, PhysicalTypeID physicalType,
     const NullMask* nullMask, bool valueRequiredIfUnsupported) {

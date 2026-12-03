@@ -62,8 +62,13 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapQueryPrimaryKeyLookup(
     auto alias = lookup.getNodeID()->cast<PropertyExpression>().getRawVariableName();
     auto printInfo = std::make_unique<QueryPrimaryKeyLookupPrintInfo>(tableEntry->getName(),
         lookup.getKey()->toString(), alias, lookup.getProperties());
-    return std::make_unique<QueryPrimaryKeyLookup>(table, std::move(scanInfo), std::move(tableInfo),
-        std::move(keyEvaluator), mapOperator(child), getOperatorID(), std::move(printInfo));
+    auto result =
+        std::make_unique<QueryPrimaryKeyLookup>(table, std::move(scanInfo), std::move(tableInfo),
+            std::move(keyEvaluator), mapOperator(child), getOperatorID(), std::move(printInfo));
+    if (lookup.isLocalKey()) {
+        result->setLocalKeyScope(lookup.getNamespaceScope(), lookup.getNamespaceScopeSources());
+    }
+    return result;
 }
 
 } // namespace processor

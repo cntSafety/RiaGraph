@@ -23,6 +23,10 @@ namespace-specific physical copies of user tables.
    - [x] Add namespace catalog entries, stable IDs, namespace DDL, and restrictive drop.
    - [x] Rename a namespace in place of its ID (`ALTER NAMESPACE ... RENAME TO`), logged as the
          existing catalog-entry drop and create records; no member, policy, or index rewrite.
+   - [x] Match namespace names exactly, like labels in Cypher (RiaGraphDev#324): the definitions
+         set keys names case-sensitively; only the keyword `GLOBAL` names the implicit namespace,
+         a quoted `` `GLOBAL` `` is an ordinary name. No storage change: stored names keep their
+         declared spelling, and a file from before holds no two names differing only in case.
    - [x] Persist table allowed sets and key scope as optional metadata.
    - [x] Implement session selection/reset, catalog-switch reset, and cached-plan dependencies.
    - [x] Add explicitly versioned catalog/WAL serialization and safe legacy defaults.
@@ -50,8 +54,9 @@ namespace-specific physical copies of user tables.
 
 ## Design constraints
 
-- Resolve catalog identifiers to numeric IDs before execution. Do not compare namespace
-  strings for each row, edge, or index probe. Only explicit `namespace()` output needs names.
+- Resolve catalog identifiers to numeric IDs before execution, matching namespace names
+  exactly in every position (DDL, selectors, parameters, policies, COPY, session selection).
+  Do not compare namespace strings for each row, edge, or index probe. Only explicit `namespace()` output needs names.
 - Preserve unrestricted/global-only operator specialization and physical-plan reuse.
   Do not introduce an always-true generic filter or widen stored element IDs.
 - Use existing MVCC, undo, WAL, checkpoints, and storage ownership. Every persistent

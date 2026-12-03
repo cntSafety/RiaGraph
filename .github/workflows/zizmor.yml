@@ -1,10 +1,12 @@
 name: GitHub Actions Security Analysis with zizmor 🌈
 
-# Disabled: it failed on every run in RiaGraphDev. The checkout step cannot read
-# the private repository, because the job grants only security-events: write and
-# no contents: read. Uploading SARIF to code scanning in a private repository may
-# also need GitHub Advanced Security. Restore the push and pull_request triggers
-# once it passes; until then it can still be started by hand.
+# Disabled: it failed on every run in RiaGraphDev. The checkout step could not
+# read the private repository, because the job granted only security-events:
+# write; it now also has contents: read and actions: read, which zizmor-action
+# documents for private repositories. Uploading SARIF to code scanning in a
+# private repository still needs GitHub Advanced Security (without it, set
+# advanced-security: false and read the findings in the log). Restore the push
+# and pull_request triggers once a run by hand passes.
 on:
   workflow_dispatch:
 
@@ -16,11 +18,13 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       security-events: write # Required for upload-sarif (used by zizmor-action) to upload SARIF files.
+      contents: read # Private repository: checkout needs it.
+      actions: read # Private repository: asked for by zizmor-action's README.
     steps:
       - name: Checkout repository
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Run zizmor 🌈
-        uses: zizmorcore/zizmor-action@5f14fd08f7cf1cb1609c1e344975f152c7ee938d # v0.5.6
+        uses: zizmorcore/zizmor-action@45d7276c9ca790aabd705e31ca99c6185c3e76dd # v0.8.1

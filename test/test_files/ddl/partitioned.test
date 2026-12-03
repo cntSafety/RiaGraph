@@ -183,6 +183,164 @@ Binder exception: Cannot set property id in table T_p0 because it is used as pri
 ---- 1
 1|b
 
+# Each CHECKPOINT has to publish what it wrote of a partition's primary-key index. It did not:
+# the index's inserts stayed pending and every later checkpoint merged them in again, so the
+# index doubled per round until a slot split crashed the process (#367).
+-CASE PartitionedRepeatedSetCheckpoint
+-SKIP_IN_MEM
+-STATEMENT CALL auto_checkpoint=false;
+---- ok
+-STATEMENT CREATE NODE TABLE P (id INT64, k INT64, g INT64, s STRING, PRIMARY KEY(id)) PARTITION BY HASH (k) PARTITIONS 1;
+---- ok
+-STATEMENT UNWIND range(1, 6000) AS i CREATE (:P {id: i, k: i, g: i, s: 'x'});
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (p:P) SET p.g = p.g + 1;
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (p:P) SET p.g = p.g + 1;
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (p:P) SET p.g = p.g + 1;
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (p:P) SET p.g = p.g + 1;
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (p:P) RETURN count(*), sum(p.g - p.id);
+---- 1
+6000|24000
+-STATEMENT MATCH (p:P {id: 1}) RETURN p.id, p.k, p.g, p.s;
+---- 1
+1|1|5|x
+-STATEMENT MATCH (p:P {id: 6000}) RETURN p.id, p.k, p.g, p.s;
+---- 1
+6000|6000|6004|x
+-STATEMENT MATCH (p:P {id: 6001}) RETURN count(*);
+---- 1
+0
+-STATEMENT CREATE (:P {id: 3000, k: 3000, g: 0, s: 'dup'});
+---- error
+Runtime exception: Found duplicated primary key value 3000, which violates the uniqueness constraint of the primary key column.
+# The partition column stays read-only.
+-STATEMENT MATCH (p:P) SET p.k = p.k + 2;
+---- error
+Binder exception: Cannot set property k in table P_p0 because it is the partition column of partitioned table P. Updating the partition key would move the row to another partition, which is not supported. Try delete and then insert with the new value.
+-RELOADDB
+-STATEMENT CALL auto_checkpoint=false;
+---- ok
+-STATEMENT MATCH (p:P) RETURN count(*), sum(p.g - p.id);
+---- 1
+6000|24000
+-STATEMENT MATCH (p:P {id: 4321}) RETURN p.id, p.g;
+---- 1
+4321|4325
+-STATEMENT MATCH (p:P) SET p.g = p.g + 1;
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (p:P {id: 4321}) RETURN p.id, p.g;
+---- 1
+4321|4326
+-STATEMENT CREATE (:P {id: 1, k: 1, g: 0, s: 'dup'});
+---- error
+Runtime exception: Found duplicated primary key value 1, which violates the uniqueness constraint of the primary key column.
+
+-CASE PartitionedRepeatedStringSetCheckpoint
+-SKIP_IN_MEM
+-STATEMENT CALL auto_checkpoint=false;
+---- ok
+-STATEMENT CREATE NODE TABLE P (id INT64, k INT64, g INT64, s STRING, PRIMARY KEY(id)) PARTITION BY HASH (k) PARTITIONS 2;
+---- ok
+-STATEMENT UNWIND range(1, 10000) AS i CREATE (:P {id: i, k: i, g: i, s: 'x'});
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (p:P) SET p.s = 'a' + p.s;
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (p:P) SET p.s = 'b' + p.s;
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (p:P) SET p.s = 'c' + p.s;
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (p:P) SET p.s = 'd' + p.s;
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.s = 'dcbax' RETURN count(*);
+---- 1
+10000
+-STATEMENT MATCH (p:P_p0) RETURN count(*) > 0;
+---- 1
+True
+-STATEMENT MATCH (p:P_p1) RETURN count(*) > 0;
+---- 1
+True
+-STATEMENT MATCH (p:P {id: 7777}) RETURN p.id, p.k, p.s;
+---- 1
+7777|7777|dcbax
+-RELOADDB
+-STATEMENT MATCH (p:P) WHERE p.s = 'dcbax' RETURN count(*);
+---- 1
+10000
+-STATEMENT MATCH (p:P {id: 2}) RETURN p.id, p.s;
+---- 1
+2|dcbax
+
+# A string primary key keeps its keys in the index's overflow file; DELETE plus re-CREATE of
+# every row goes through both the index's deletions and its insertions.
+-CASE PartitionedRepeatedRecreateCheckpoint
+-SKIP_IN_MEM
+-STATEMENT CALL auto_checkpoint=false;
+---- ok
+-STATEMENT CREATE NODE TABLE Q (id STRING, k INT64, PRIMARY KEY(id)) PARTITION BY HASH (k) PARTITIONS 3;
+---- ok
+-STATEMENT UNWIND range(1, 8000) AS i CREATE (:Q {id: 'key-long-enough-for-overflow-' + string(i), k: i});
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (q:Q) DELETE q;
+---- ok
+-STATEMENT UNWIND range(1, 8000) AS i CREATE (:Q {id: 'key-long-enough-for-overflow-' + string(i), k: i});
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (q:Q) DELETE q;
+---- ok
+-STATEMENT UNWIND range(1, 8000) AS i CREATE (:Q {id: 'key-long-enough-for-overflow-' + string(i), k: i});
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (q:Q) SET q.k = q.k;
+---- error
+Binder exception: Cannot set property k in table Q_p0 because it is the partition column of partitioned table Q. Updating the partition key would move the row to another partition, which is not supported. Try delete and then insert with the new value.
+-STATEMENT MATCH (q:Q) RETURN count(*);
+---- 1
+8000
+-STATEMENT MATCH (q:Q {id: 'key-long-enough-for-overflow-4000'}) RETURN q.k;
+---- 1
+4000
+-RELOADDB
+-STATEMENT MATCH (q:Q) RETURN count(*);
+---- 1
+8000
+-STATEMENT MATCH (q:Q {id: 'key-long-enough-for-overflow-7999'}) RETURN q.k;
+---- 1
+7999
+-STATEMENT CREATE (:Q {id: 'key-long-enough-for-overflow-1', k: 1});
+---- error
+Runtime exception: Found duplicated primary key value key-long-enough-for-overflow-1, which violates the uniqueness constraint of the primary key column.
+
 -CASE PartitionedRelTables
 -STATEMENT CREATE NODE TABLE Item (id INT64 PRIMARY KEY);
 ---- 1

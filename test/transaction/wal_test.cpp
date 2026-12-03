@@ -1216,7 +1216,12 @@ TEST_F(WalTest, ReadOnlyRecoveryNoWALFile) {
     ASSERT_TRUE(std::filesystem::exists(walFilePath));
     ASSERT_TRUE(std::filesystem::file_size(walFilePath) > 0);
 
-    // Remove WAL file
+    // Close the database before removing the WAL. On Windows a file removed while the database
+    // still holds it open stays delete-pending until the handle closes, and libc++'s exists()
+    // throws on such a file instead of returning false (RiaGraphDev#226).
+    conn.reset();
+    database.reset();
+    ASSERT_TRUE(std::filesystem::exists(walFilePath));
     std::filesystem::remove(walFilePath);
     ASSERT_FALSE(std::filesystem::exists(walFilePath));
 

@@ -1,0 +1,157 @@
+-DATASET CSV empty
+
+--
+
+# A macro body and a DEFAULT are parsed expressions that the catalog stores. Every kind of
+# expression the parser builds has to be copied, written and read back
+# (cntSafety/RiaGraph#296). A comparison, boolean operator, IS NULL or lambda in either one
+# used to make the database unreadable after a checkpoint.
+
+-CASE MacroBodyKindsSurviveCheckpoint
+-STATEMENT CREATE MACRO m_cmp(a) AS a > 1 AND a <= 5 OR a = 9
+---- ok
+-STATEMENT CREATE MACRO m_ne(a) AS a <> 1 XOR a < 0
+---- ok
+-STATEMENT CREATE MACRO m_not(a) AS NOT a >= 3
+---- ok
+-STATEMENT CREATE MACRO m_null(a) AS a IS NULL
+---- ok
+-STATEMENT CREATE MACRO m_notnull(a) AS a IS NOT NULL
+---- ok
+-STATEMENT CREATE MACRO m_case(a) AS CASE WHEN a = 1 THEN 'one' ELSE 'other' END
+---- ok
+-STATEMENT CREATE MACRO m_lambda(a) AS list_transform(a, x -> x + 1)
+---- ok
+-STATEMENT CREATE MACRO m_filter(a) AS list_filter(a, x -> x > 1 AND x IS NOT NULL)
+---- ok
+-STATEMENT CREATE MACRO m_any(a) AS any(x IN a WHERE x = 2)
+---- ok
+-STATEMENT CREATE MACRO m_reduce(a) AS list_reduce(a, (x, y) -> x + y)
+---- ok
+-STATEMENT RETURN m_cmp(3), m_cmp(9), m_cmp(7), m_ne(2), m_not(1), m_null(NULL), m_notnull(NULL), m_case(1), m_lambda([1, 2]), m_filter([1, 2, 3]), m_any([1, 2]), m_reduce([1, 2, 3])
+---- 1
+True|True|False|True|True|True|False|one|[2,3]|[2,3]|True|6
+-STATEMENT CHECKPOINT
+---- ok
+-RELOADDB
+-STATEMENT RETURN m_cmp(3), m_cmp(9), m_cmp(7), m_ne(2), m_not(1), m_null(NULL), m_notnull(NULL), m_case(1), m_lambda([1, 2]), m_filter([1, 2, 3]), m_any([1, 2]), m_reduce([1, 2, 3])
+---- 1
+True|True|False|True|True|True|False|one|[2,3]|[2,3]|True|6
+
+-CASE MacroBodyKindsSurviveWalReplay
+-STATEMENT CALL auto_checkpoint=false
+---- ok
+-STATEMENT CREATE MACRO m_cmp(a) AS a > 1 AND NOT a IS NULL
+---- ok
+-STATEMENT CREATE MACRO m_any(a) AS any(x IN a WHERE x = 2)
+---- ok
+-RELOADDB
+-STATEMENT RETURN m_cmp(3), m_any([1, 2])
+---- 1
+True|True
+
+-CASE DefaultKindsSurviveCheckpoint
+-STATEMENT CREATE NODE TABLE D(id INT64, b BOOL DEFAULT 1 = 1 AND NOT 2 < 1, n BOOL DEFAULT NULL IS NULL, l INT64[] DEFAULT list_transform([1, 2], x -> x + 1), q BOOL DEFAULT any(x IN [1, 2] WHERE x = 2), PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE (:D {id: 1})
+---- ok
+-STATEMENT CHECKPOINT
+---- ok
+-RELOADDB
+-STATEMENT CREATE (:D {id: 2})
+---- ok
+-STATEMENT MATCH (d:D) RETURN d.id, d.b, d.n, d.l, d.q
+---- 2
+1|True|True|[2,3]|True
+2|True|True|[2,3]|True
+
+-CASE SubqueryInMacroBody
+-STATEMENT CREATE NODE TABLE N(id INT64, PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE REL TABLE E(FROM N TO N, w INT64)
+---- ok
+-STATEMENT CREATE (:N {id: 1})-[:E {w: 5}]->(:N {id: 2})
+---- ok
+-STATEMENT CREATE MACRO m_count(a) AS COUNT { MATCH (n:N) WHERE n.id = a }
+---- ok
+-STATEMENT CREATE MACRO m_exists(a) AS EXISTS { MATCH (s:N)-[:E]->(t:N) WHERE s.id = a }
+---- ok
+-STATEMENT CREATE MACRO m_rec(a) AS COUNT { MATCH (s:N {id: a + 0})-[e:E*1..2 (r, o | WHERE r.w > a)]->(t:N) }
+---- ok
+-STATEMENT CREATE MACRO m_hint(a) AS COUNT { MATCH (s:N)-[e:E]->(t:N) WHERE s.id = a HINT s JOIN (e JOIN t) }
+---- ok
+-STATEMENT RETURN m_count(1), m_count(9), m_exists(1), m_exists(2), m_rec(1), m_rec(2), m_hint(1)
+---- 1
+1|0|True|False|1|0|1
+-STATEMENT UNWIND [1, 2, 3] AS i RETURN i, m_exists(i)
+---- 3
+1|True
+2|False
+3|False
+-STATEMENT CHECKPOINT
+---- ok
+-RELOADDB
+-STATEMENT RETURN m_count(1), m_count(9), m_exists(1), m_exists(2), m_rec(1), m_rec(2), m_hint(1)
+---- 1
+1|0|True|False|1|0|1
+-LOG MacroSubqueryVariableBoundAtCall
+-STATEMENT MATCH (n:N) RETURN m_count(n.id)
+---- error
+Binder exception: Variable n is bound by a subquery in the body of macro M_COUNT and is already in scope where the macro is called. Rename one of the two.
+-LOG SubqueryOutsideMacroUnchanged
+-STATEMENT MATCH (n:N) WHERE EXISTS { MATCH (n)-[:E]->(m:N) } RETURN n.id, COUNT { MATCH (k:N) }
+---- 1
+1|2
+
+-CASE SubqueryInMacroBodySurvivesWalReplay
+-STATEMENT CALL auto_checkpoint=false
+---- ok
+-STATEMENT CREATE NODE TABLE N(id INT64, PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE (:N {id: 1})
+---- ok
+-STATEMENT CREATE MACRO m_count(a) AS COUNT { MATCH (n:N) WHERE n.id = a }
+---- ok
+-RELOADDB
+-STATEMENT RETURN m_count(1), m_count(2)
+---- 1
+1|0
+
+-CASE SubqueryInLambdaOrDefault
+-STATEMENT CREATE NODE TABLE N(id INT64, PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE (:N {id: 1}), (:N {id: 2})
+---- ok
+-LOG SubqueryInQuantifier
+-STATEMENT RETURN any(x IN [1, 2] WHERE EXISTS { MATCH (n:N) WHERE n.id = x })
+---- error
+Binder exception: A subquery or pattern predicate inside a lambda or a list predicate is not supported. UNWIND the list and use the subquery on its elements instead.
+-LOG SubqueryInLambda
+-STATEMENT RETURN list_transform([1, 2], x -> COUNT { MATCH (n:N) WHERE n.id = x })
+---- error
+Binder exception: A subquery or pattern predicate inside a lambda or a list predicate is not supported. UNWIND the list and use the subquery on its elements instead.
+-LOG SubqueryInLambdaWithoutItsVariable
+-STATEMENT RETURN list_filter([1, 2], x -> EXISTS { MATCH (n:N) })
+---- error
+Binder exception: A subquery or pattern predicate inside a lambda or a list predicate is not supported. UNWIND the list and use the subquery on its elements instead.
+-LOG MacroWithSubqueryInLambda
+-STATEMENT CREATE MACRO m_count(a) AS COUNT { MATCH (n:N) WHERE n.id = a }
+---- ok
+-STATEMENT RETURN list_transform([1, 2], x -> m_count(x))
+---- error
+Binder exception: A subquery or pattern predicate inside a lambda or a list predicate is not supported. UNWIND the list and use the subquery on its elements instead.
+-LOG UnwindInstead
+-STATEMENT UNWIND [1, 2, 3] AS x WITH x WHERE EXISTS { MATCH (n:N) WHERE n.id = x } RETURN collect(x)
+---- 1
+[1,2]
+-LOG SubqueryInDefault
+-STATEMENT CREATE NODE TABLE D(id INT64, c INT64 DEFAULT COUNT { MATCH (n:N) }, PRIMARY KEY(id))
+---- error
+Binder exception: Cannot use a subquery in the DEFAULT value of property c.
+-STATEMENT ALTER TABLE N ADD c INT64 DEFAULT COUNT { MATCH (n:N) }
+---- error
+Binder exception: Cannot use a subquery in the DEFAULT value of property c.
+-LOG LambdaWithoutSubqueryUnchanged
+-STATEMENT RETURN list_transform([1, 2], x -> x + 1), any(x IN [1, 2] WHERE x = 2)
+---- 1
+[2,3]|True

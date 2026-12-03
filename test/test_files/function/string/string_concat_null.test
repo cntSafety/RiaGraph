@@ -1,0 +1,89 @@
+-DATASET CSV empty
+
+--
+
+# String + is an operator, so a NULL operand makes it NULL, as in openCypher and Neo4j (#231). It
+# used to run concat(), which skips NULL arguments, so NULL + 'x' read as '' + 'x'.
+-CASE StringAddNullOperand
+-STATEMENT CREATE NODE TABLE T(id INT64 PRIMARY KEY, s STRING);
+---- ok
+-STATEMENT CREATE (:T {id: 1, s: NULL}), (:T {id: 2, s: 'b'}), (:T {id: 3, s: 'abcdefghijklmnopqrstuvwxyz'}), (:T {id: 4, s: ''});
+---- ok
+# Unflat + flat, flat + unflat and unflat + unflat.
+-STATEMENT MATCH (t:T) RETURN t.id, t.s + 'x', 'x' + t.s, t.s + t.s ORDER BY t.id;
+---- 4
+1|||
+2|bx|xb|bb
+3|abcdefghijklmnopqrstuvwxyzx|xabcdefghijklmnopqrstuvwxyz|abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz
+4|x|x|
+-STATEMENT MATCH (t:T) RETURN t.id, t.s + 'x' IS NULL, 'x' + t.s IS NULL, t.s + t.s IS NULL ORDER BY t.id;
+---- 4
+1|True|True|True
+2|False|False|False
+3|False|False|False
+4|False|False|False
+# A long string on the other side of a NULL is still NULL.
+-STATEMENT MATCH (t:T) RETURN t.id, t.s + 'a long string over twelve bytes', 'a long string over twelve bytes' + t.s ORDER BY t.id;
+---- 4
+1||
+2|ba long string over twelve bytes|a long string over twelve bytesb
+3|abcdefghijklmnopqrstuvwxyza long string over twelve bytes|a long string over twelve bytesabcdefghijklmnopqrstuvwxyz
+4|a long string over twelve bytes|a long string over twelve bytes
+# Flat + unflat with both sides from the graph: a is flat against the scan of b.
+-STATEMENT MATCH (a:T), (b:T) WHERE a.id = 1 RETURN b.id, a.s + b.s IS NULL, b.s + a.s IS NULL ORDER BY b.id;
+---- 4
+1|True|True
+2|True|True
+3|True|True
+4|True|True
+-STATEMENT MATCH (a:T), (b:T) WHERE a.id = 3 RETURN b.id, a.s + b.s, b.s + a.s ORDER BY b.id;
+---- 4
+1||
+2|abcdefghijklmnopqrstuvwxyzb|babcdefghijklmnopqrstuvwxyz
+3|abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz|abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz
+4|abcdefghijklmnopqrstuvwxyz|abcdefghijklmnopqrstuvwxyz
+# In a filter.
+-STATEMENT MATCH (t:T) WHERE t.s + 'x' IS NULL RETURN t.id;
+---- 1
+1
+-STATEMENT MATCH (t:T) WHERE t.s + 'x' = 'bx' RETURN t.id;
+---- 1
+2
+
+# An untyped NULL literal binds against a STRING operand instead of failing the overload
+# resolution of +, and gives NULL.
+-CASE StringAddUntypedNull
+-STATEMENT RETURN NULL + 'x' IS NULL, 'x' + NULL IS NULL, NULL + NULL IS NULL;
+---- 1
+True|True|True
+-STATEMENT RETURN typeof(NULL + 'x'), typeof('x' + NULL);
+---- 1
+STRING|STRING
+-STATEMENT RETURN CAST(NULL AS STRING) + 'x' IS NULL, 'x' + CAST(NULL AS STRING) IS NULL, CAST(NULL AS STRING) + CAST(NULL AS STRING) IS NULL;
+---- 1
+True|True|True
+-STATEMENT UNWIND ['a', NULL, 'abcdefghijklmnopqrstuvwxyz'] AS s RETURN s + 'x', NULL + s IS NULL;
+---- 3
+ax|True
+|True
+abcdefghijklmnopqrstuvwxyzx|True
+# The other + overloads are unchanged.
+-STATEMENT RETURN 1 + NULL IS NULL, [1] + NULL IS NULL, NULL + 1 IS NULL;
+---- 1
+True|True|True
+-STATEMENT RETURN 'a' + 'b', '' + '', 'abc' + '', 'abcdefghijkl' + 'm', 'abcdefghij' + 'mn';
+---- 1
+ab||abc|abcdefghijklm|abcdefghijmn
+# A typed non-STRING operand is still not cast to STRING for +.
+-STATEMENT RETURN 1 + 'x';
+---- error(regex)
+^Binder exception: Cannot match a built-in function for given function \+\(INT64,STRING\)\. Supported inputs are[\s\S]*
+
+# concat() and concat_ws() are functions, not operators, and keep skipping NULL arguments.
+-CASE ConcatKeepsSkippingNull
+-STATEMENT RETURN concat(NULL, 'x'), concat(CAST(NULL AS STRING), 'x'), concat('a', NULL, 'b');
+---- 1
+x|x|ab
+-STATEMENT RETURN concat_ws('-', NULL, 'a', 'b');
+---- 1
+a-b

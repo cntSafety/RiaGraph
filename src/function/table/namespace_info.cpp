@@ -98,9 +98,10 @@ Row getInfo(const main::ClientContext* context, const std::string& tableName) {
             if (!row.policy.empty()) {
                 row.policy += ", ";
             }
+            // Quoted as element_counts quotes it, so a name holding a backtick reads back.
             row.policy += id == GLOBAL_NAMESPACE_ID ?
                               "GLOBAL" :
-                              "`" + namespaces->getName(transaction, id) + "`";
+                              StringUtils::quoteIdentifier(namespaces->getName(transaction, id));
         }
     }
     row.key = table->getTableType() == TableType::NODE ?

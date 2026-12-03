@@ -125,8 +125,7 @@ std::unique_ptr<Statement> Transformer::transformCreateNodeTable(
     auto createTableInfo =
         CreateTableInfo(TableType::NODE, tableName, transformConflictAction(ctx.iC_IfNotExists()));
     if (ctx.iC_NamespaceScope()) {
-        createTableInfo.namespaceSelector =
-            transformNamespaceList(*ctx.iC_NamespaceScope()->iC_NamespaceList());
+        createTableInfo.namespaceSelector = transformNamespaceScope(*ctx.iC_NamespaceScope());
     }
     // If CREATE NODE TABLE AS syntax
     if (ctx.oC_Query()) {
@@ -191,8 +190,7 @@ std::unique_ptr<Statement> Transformer::transformCreateRelGroup(
     auto conflictAction = transformConflictAction(ctx.iC_IfNotExists());
     auto createTableInfo = CreateTableInfo(common::TableType::REL, tableName, conflictAction);
     if (ctx.iC_NamespaceScope()) {
-        createTableInfo.namespaceSelector =
-            transformNamespaceList(*ctx.iC_NamespaceScope()->iC_NamespaceList());
+        createTableInfo.namespaceSelector = transformNamespaceScope(*ctx.iC_NamespaceScope());
     }
     if (ctx.iC_PropertyDefinitions()) {
         createTableInfo.propertyDefinitions =

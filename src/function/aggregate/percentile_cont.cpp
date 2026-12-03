@@ -23,7 +23,7 @@ struct PercentileContElement {
 struct PercentileContState : public AggregateStateWithNull {
     explicit PercentileContState(double percentile = 0) : percentile{percentile} {}
 
-    uint32_t getStateSize() const override { return sizeof(*this); }
+    uint32_t getStateSize() const override { return getSizeOf(*this); }
 
     void writeToVector(common::ValueVector* outputVector, uint64_t pos) override {
         outputVector->setValue(pos, result);

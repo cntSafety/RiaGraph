@@ -13,6 +13,10 @@ namespace main {
 class ClientContext;
 } // namespace main
 
+namespace function {
+class NamespaceScopeSource;
+} // namespace function
+
 namespace processor {
 
 std::unique_ptr<storage::TableScanState> createNodeTableScanState(storage::NodeTable* table,
@@ -94,6 +98,8 @@ struct ScanNodeTableInfo : ScanTableInfo {
     // Null keeps unrestricted scans on their existing path. Scoped plan clones
     // share immutable IDs instead of copying a set into every scan descriptor.
     std::shared_ptr<const common::NamespaceSet> namespaceScope;
+    // Scopes known only at execution, intersected with namespaceScope for each execution.
+    std::vector<std::shared_ptr<const function::NamespaceScopeSource>> namespaceScopeSources;
     ScanNodeTableInfo(storage::Table* table,
         std::vector<storage::ColumnPredicateSet> columnPredicates)
         : ScanTableInfo{table, std::move(columnPredicates)} {}
@@ -104,7 +110,8 @@ struct ScanNodeTableInfo : ScanTableInfo {
 
 private:
     ScanNodeTableInfo(const ScanNodeTableInfo& other)
-        : ScanTableInfo{other}, namespaceScope{other.namespaceScope} {}
+        : ScanTableInfo{other}, namespaceScope{other.namespaceScope},
+          namespaceScopeSources{other.namespaceScopeSources} {}
 };
 
 class ScanNodeTable final : public ScanTable {

@@ -48,6 +48,7 @@ class Database;
 
 namespace function {
 struct TableFunction;
+class NamespaceScopeSource;
 } // namespace function
 
 namespace transaction {
@@ -204,6 +205,7 @@ public:
     std::unique_ptr<BoundRegularQuery> bindQuery(const parser::Statement& statement);
     NormalizedSingleQuery bindSingleQuery(const parser::SingleQuery& singleQuery);
     NormalizedQueryPart bindQueryPart(const parser::QueryPart& queryPart);
+    void combineUnionColumnTypes(std::vector<NormalizedSingleQuery>& normalizedSingleQueries);
 
     /*** bind standalone call ***/
     std::unique_ptr<BoundStatement> bindStandaloneCall(const parser::Statement& statement);
@@ -286,6 +288,17 @@ public:
     BoundGraphPattern bindGraphPattern(const std::vector<parser::PatternElement>& graphPattern,
         bool namespaceWrite = false);
     common::NamespaceSet bindNamespaceSelector(const parser::NamespaceSelector& selector) const;
+    std::shared_ptr<Expression> bindNamespaceParameter(const std::string& parameter);
+    std::shared_ptr<const function::NamespaceScopeSource> bindNamespaceReadSource(
+        const parser::NamespaceSelector& selector);
+    std::optional<common::namespace_id_t> bindNamespaceWriteParameter(
+        const parser::NamespaceSelector& selector);
+    std::string bindNamespaceNameParameter(const std::string& parameter);
+    // Selector parameters of reads, which execution resolves before the plan runs.
+    const std::vector<std::shared_ptr<const function::NamespaceScopeSource>>&
+    getNamespaceSelectorSources() const {
+        return namespaceSelectorSources;
+    }
     std::shared_ptr<Expression> bindNamespaceReadPredicate(const parser::NodePattern& pattern,
         NodeOrRelExpression& entity);
     void prepareNamespaceWrites(const std::optional<parser::NamespaceSelector>& selector,
@@ -369,7 +382,12 @@ private:
     main::ClientContext* clientContext;
     std::vector<extension::BinderExtension*> binderExtensions;
     common::NamespaceSet namespaceReadBase;
+    // An outer `IN $list` of the clause being bound; namespaceReadBase is then unrestricted.
+    std::shared_ptr<const function::NamespaceScopeSource> namespaceReadBaseSource;
+    std::vector<std::shared_ptr<const function::NamespaceScopeSource>> namespaceSelectorSources;
     std::optional<common::namespace_id_t> namespaceWriteDefault;
+    // The write default is a parameter without a value yet (prepared without values).
+    bool namespaceWriteDeferred = false;
     std::unordered_set<std::string> namespaceExistingPatterns;
     std::unordered_map<std::string, common::namespace_id_t> namespaceNewTargets;
     expression_vector namespaceWriteAssertions;

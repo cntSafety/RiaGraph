@@ -167,6 +167,8 @@ public:
 private:
     std::shared_ptr<Expression> createFoldedExpression(
         const std::shared_ptr<Expression>& expression, common::Value value) const;
+    std::shared_ptr<Expression> nameAsWritten(const parser::ParsedExpression& parsedExpression,
+        std::shared_ptr<Expression> expression) const;
     std::shared_ptr<Expression> simplifyExpression(const std::shared_ptr<Expression>& expression);
     std::shared_ptr<Expression> simplifyBooleanExpression(
         const std::shared_ptr<Expression>& expression);

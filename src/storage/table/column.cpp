@@ -354,10 +354,10 @@ void Column::updateStatistics(ColumnChunkMetadata& metadata, offset_t maxIndex,
     DASSERT((!min && !max) || (min && max));
     if (min && max) {
         // If new values are outside of the existing min/max, update them
-        if (max->gt(metadata.compMeta.max, dataType.getPhysicalType())) {
+        if (StorageValue::raisesMax(metadata.compMeta.max, *max, dataType.getPhysicalType())) {
             metadata.compMeta.max = *max;
         }
-        if (metadata.compMeta.min.gt(*min, dataType.getPhysicalType())) {
+        if (StorageValue::lowersMin(metadata.compMeta.min, *min, dataType.getPhysicalType())) {
             metadata.compMeta.min = *min;
         }
     }

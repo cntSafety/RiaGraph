@@ -97,3 +97,209 @@ age|PERSON_id
 20|45
 20|25
 20|40
+
+# UNION tags are case-sensitive, like STRUCT field names and map keys
+# (cntSafety/RiaGraph#218): UNION(a INT64, A STRING) has two members.
+-CASE UnionTagCaseSensitive
+-LOG UnionExtractExactTag
+-STATEMENT RETURN union_extract(union_value(Num := 1), 'Num'), union_tag(union_value(Num := 1))
+---- 1
+1|Num
+-STATEMENT RETURN union_extract(union_value(Num := 1), 'num')
+---- error
+Binder exception: Invalid struct field name: num.
+-STATEMENT RETURN union_extract(union_value(a := 1), 'TAG')
+---- error
+Binder exception: Invalid struct field name: TAG.
+-LOG UnionTagsDifferingInCase
+-STATEMENT CREATE NODE TABLE U(id INT64, u UNION(a INT64, A STRING), PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE (:U {id: 1, u: 5}), (:U {id: 2, u: 'x'})
+---- ok
+-STATEMENT MATCH (n:U) RETURN n.id, n.u, union_tag(n.u), union_extract(n.u, 'a'), union_extract(n.u, 'A') ORDER BY n.id
+---- 2
+1|5|a|5|
+2|x|A||x
+-LOG UnionCastMatchesTagsExactly
+-STATEMENT RETURN CAST(union_value(a := 1) AS UNION(a INT64, b STRING)), union_tag(CAST(union_value(A := 1) AS UNION(a STRING, A INT64)))
+---- 1
+1|A
+-STATEMENT RETURN CAST(union_value(a := 1) AS UNION(A INT64, b STRING))
+---- error
+Conversion exception: Cannot cast from UNION(a INT64) to UNION(A INT64, b STRING), target type is missing field 'a'.
+-LOG UnionParquetRoundTripKeepsTagCase
+-STATEMENT COPY (MATCH (n:U) RETURN n.id AS id, n.u AS u) TO '${DATABASE_PATH}/union_tag_case.parquet'
+---- ok
+-STATEMENT CREATE NODE TABLE U2(id INT64, u UNION(a INT64, A STRING), PRIMARY KEY(id))
+---- ok
+-STATEMENT COPY U2 FROM '${DATABASE_PATH}/union_tag_case.parquet'
+---- ok
+-STATEMENT MATCH (n:U2) RETURN n.id, n.u, union_tag(n.u) ORDER BY n.id
+---- 2
+1|5|a
+2|x|A
+
+# A member may be named like the internal tag field that precedes the members: members are looked
+# up after it, by position, and union_extract(u, 'tag') is no key of a UNION without such a member
+# (cntSafety/RiaGraph#334).
+-CASE UnionMemberNamedTag
+-LOG UnionExtractTagIsNoMember
+-STATEMENT RETURN union_extract(union_value(a := 1), 'tag')
+---- error
+Binder exception: Invalid struct field name: tag.
+-STATEMENT RETURN union_extract(union_value(b := 'q'), 'tag')
+---- error
+Binder exception: Invalid struct field name: tag.
+-LOG UnionValueOfMemberNamedTag
+-STATEMENT RETURN union_value(tag := 7), union_tag(union_value(tag := 7)), union_extract(union_value(tag := 7), 'tag')
+---- 1
+7|tag|7
+-LOG UnionColumnWithMemberNamedTag
+-STATEMENT CREATE NODE TABLE T(id INT64, u UNION(tag INT64, s STRING), PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE (:T {id: 1, u: union_value(tag := 7)}), (:T {id: 2, u: union_value(s := 'q')}), (:T {id: 3, u: 8})
+---- ok
+-STATEMENT MATCH (t:T) RETURN t.id, t.u, union_tag(t.u) ORDER BY t.id
+---- 3
+1|7|tag
+2|q|s
+3|8|tag
+-STATEMENT MATCH (t:T) WHERE union_tag(t.u) = 'tag' RETURN t.id, union_extract(t.u, 'tag') ORDER BY t.id
+---- 2
+1|7
+3|8
+-STATEMENT MATCH (t:T) WHERE union_tag(t.u) = 's' RETURN t.id, union_extract(t.u, 's')
+---- 1
+2|q
+-LOG UnionCastToMemberNamedTag
+-STATEMENT RETURN CAST(union_value(tag := 7) AS UNION(s STRING, tag INT64)), union_tag(CAST(union_value(tag := 7) AS UNION(s STRING, tag INT64)))
+---- 1
+7|tag
+-STATEMENT RETURN CAST(union_value(a := 7) AS UNION(tag INT64, s STRING))
+---- error
+Conversion exception: Cannot cast from UNION(a INT64) to UNION(tag INT64, s STRING), target type is missing field 'a'.
+-LOG UnionMemberNamedTagOfTheTagFieldType
+-STATEMENT RETURN union_tag(CAST(union_value(tag := CAST(3 AS UINT16)) AS UNION(s STRING, tag UINT16))), union_extract(CAST(union_value(tag := CAST(3 AS UINT16)) AS UNION(s STRING, tag UINT16)), 'tag')
+---- 1
+tag|3
+-LOG UnionParquetRoundTripWithMemberNamedTag
+-STATEMENT COPY (MATCH (t:T) RETURN t.id AS id, t.u AS u) TO '${DATABASE_PATH}/union_member_tag.parquet'
+---- ok
+-STATEMENT CREATE NODE TABLE T2(id INT64, u UNION(tag INT64, s STRING), PRIMARY KEY(id))
+---- ok
+-STATEMENT COPY T2 FROM '${DATABASE_PATH}/union_member_tag.parquet'
+---- ok
+-STATEMENT MATCH (t:T2) RETURN t.id, t.u, union_tag(t.u) ORDER BY t.id
+---- 3
+1|7|tag
+2|q|s
+3|8|tag
+
+# A UNION read back from Parquet is the STRUCT that holds it (tag field, then members). Copied into
+# a UNION column of another type it is cast like that UNION: by member name, or a conversion error
+# for a member the column lacks; never the STRUCT's text in a STRING member
+# (cntSafety/RiaGraph#335).
+-CASE UnionParquetCopyIntoOtherUnionType
+-STATEMENT CREATE NODE TABLE U(id INT64, u UNION(a INT64, b STRING), PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE (:U {id: 1, u: union_value(a := 5)}), (:U {id: 2, u: union_value(b := 'x')}), (:U {id: 3})
+---- ok
+-STATEMENT COPY (MATCH (n:U) RETURN n.id AS id, n.u AS u) TO '${DATABASE_PATH}/union_other_tags.parquet'
+---- ok
+-LOG ReorderedMembersMapByName
+-STATEMENT CREATE NODE TABLE U3(id INT64, u UNION(b STRING, a INT64), PRIMARY KEY(id))
+---- ok
+-STATEMENT COPY U3 FROM '${DATABASE_PATH}/union_other_tags.parquet'
+---- ok
+-STATEMENT MATCH (n:U3) RETURN n.id, n.u, union_tag(n.u) ORDER BY n.id
+---- 3
+1|5|a
+2|x|b
+3||
+-LOG ExtraTargetMember
+-STATEMENT CREATE NODE TABLE U5(id INT64, u UNION(c DOUBLE, a INT64, b STRING), PRIMARY KEY(id))
+---- ok
+-STATEMENT COPY U5 FROM '${DATABASE_PATH}/union_other_tags.parquet'
+---- ok
+-STATEMENT MATCH (n:U5) RETURN n.id, n.u, union_tag(n.u) ORDER BY n.id
+---- 3
+1|5|a
+2|x|b
+3||
+-LOG MemberCastToTargetMemberType
+-STATEMENT CREATE NODE TABLE U6(id INT64, u UNION(a DOUBLE, b STRING), PRIMARY KEY(id))
+---- ok
+-STATEMENT COPY U6 FROM '${DATABASE_PATH}/union_other_tags.parquet'
+---- ok
+-STATEMENT MATCH (n:U6) RETURN n.id, n.u, union_tag(n.u) ORDER BY n.id
+---- 3
+1|5.000000|a
+2|x|b
+3||
+-LOG MissingTargetMember
+-STATEMENT CREATE NODE TABLE U4(id INT64, u UNION(y STRING), PRIMARY KEY(id))
+---- ok
+-STATEMENT COPY U4 FROM '${DATABASE_PATH}/union_other_tags.parquet'
+---- error
+Conversion exception: Cannot cast from UNION(a INT64, b STRING) to UNION(y STRING), target type is missing field 'a'.
+-STATEMENT CREATE NODE TABLE U7(id INT64, u UNION(a INT64), PRIMARY KEY(id))
+---- ok
+-STATEMENT COPY U7 FROM '${DATABASE_PATH}/union_other_tags.parquet'
+---- error
+Conversion exception: Cannot cast from UNION(a INT64, b STRING) to UNION(a INT64), target type is missing field 'b'.
+-LOG EqualUnionTypeKeepsMembers
+-STATEMENT CREATE NODE TABLE U2(id INT64, u UNION(x INT64, y STRING), PRIMARY KEY(id))
+---- ok
+-STATEMENT COPY U2 FROM '${DATABASE_PATH}/union_other_tags.parquet'
+---- ok
+-STATEMENT MATCH (n:U2) RETURN n.id, n.u, union_tag(n.u) ORDER BY n.id
+---- 3
+1|5|x
+2|x|y
+3||
+-STATEMENT MATCH (n:U) RETURN n.id, CAST(n.u AS UNION(x INT64, y STRING)) ORDER BY n.id
+---- 3
+1|5
+2|x
+3|
+-LOG LoadFromCastByName
+-STATEMENT LOAD FROM '${DATABASE_PATH}/union_other_tags.parquet' RETURN id, CAST(u AS UNION(b STRING, a INT64)), union_tag(CAST(u AS UNION(b STRING, a INT64)))
+---- 3
+1|5|a
+2|x|b
+3||
+-LOG ArrayMemberIsValidated
+-STATEMENT CREATE NODE TABLE A(id INT64, u UNION(a INT64[2], b STRING), PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE (:A {id: 1, u: union_value(a := CAST([1, 2] AS INT64[2]))}), (:A {id: 2, u: union_value(b := 'x')})
+---- ok
+-STATEMENT COPY (MATCH (n:A) RETURN n.id AS id, n.u AS u) TO '${DATABASE_PATH}/union_array.parquet'
+---- ok
+-STATEMENT CREATE NODE TABLE A2(id INT64, u UNION(b STRING, a INT64[2]), PRIMARY KEY(id))
+---- ok
+-STATEMENT COPY A2 FROM '${DATABASE_PATH}/union_array.parquet'
+---- ok
+-STATEMENT MATCH (n:A2) RETURN n.id, n.u, union_tag(n.u) ORDER BY n.id
+---- 2
+1|[1,2]|a
+2|x|b
+-STATEMENT CREATE NODE TABLE A3(id INT64, u UNION(b STRING, a INT64[3]), PRIMARY KEY(id))
+---- ok
+-STATEMENT COPY A3 FROM '${DATABASE_PATH}/union_array.parquet'
+---- error
+Conversion exception: Unsupported casting LIST with incorrect list entry to ARRAY. Expected: 3, Actual: 2.
+-LOG InvalidTag
+-STATEMENT RETURN CAST({tag: CAST(5 AS UINT16), a: 1} AS UNION(a INT64))
+---- error
+Conversion exception: Cannot cast to UNION(a INT64): invalid UNION tag 5.
+-STATEMENT COPY (RETURN 1 AS id, {tag: CAST(5 AS UINT16), a: 1} AS u) TO '${DATABASE_PATH}/union_bad_tag.parquet'
+---- ok
+-STATEMENT CREATE NODE TABLE B(id INT64, u UNION(a INT64), PRIMARY KEY(id))
+---- ok
+-STATEMENT COPY B FROM '${DATABASE_PATH}/union_bad_tag.parquet'
+---- error
+Conversion exception: Cannot cast to UNION(a INT64): invalid UNION tag 5.
+-LOG PlainStructStaysAValue
+-STATEMENT RETURN CAST({a: 5} AS UNION(s STRING, t INT64))
+---- 1
+{a: 5}

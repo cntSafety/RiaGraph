@@ -68,6 +68,12 @@ public:
     std::unordered_map<common::table_id_t, uint64_t> captureChangeEpochs() const;
     void finalizeCheckpoint(main::ClientContext& context);
     void rollbackCheckpoint(const catalog::Catalog& catalog, main::ClientContext* context);
+    // The tables a failed checkpoint got to count as checkpointed (their epochs), so the next
+    // checkpoint skips them and reports no storage change for them, while the metadata in this
+    // manager's image still describes their storage before the failed one. The rollback sets
+    // this, so that the next checkpoint rewrites the metadata; a checkpoint that commits clears it.
+    void setUncommittedCheckpointStorage(bool value) { uncommittedCheckpointStorage = value; }
+    bool hasUncommittedCheckpointStorage() const { return uncommittedCheckpointStorage; }
 
     WAL& getWAL() const;
     ShadowFile& getShadowFile() const;
@@ -127,6 +133,10 @@ private:
 
     // Reclaim on-disk pages of indexes dropped via DROP INDEX since the last checkpoint.
     void reclaimDroppedIndexes();
+    // For a checkpoint that must keep dropped tables for an open reader: hand their pages to
+    // the page manager as free in the checkpoint image only (see
+    // FreeSpaceManager::setDeferredFreePages).
+    void deferDroppedTablePages(const catalog::Catalog& catalog);
 
 private:
     mutable std::shared_mutex mtx;
@@ -142,6 +152,8 @@ private:
     bool enableCompression;
     bool enableDefaultHashIndex;
     bool inMemory;
+    // Only the checkpointing thread reads or writes it, under the checkpoint's write gate.
+    bool uncommittedCheckpointStorage = false;
     std::vector<IndexType> registeredIndexTypes;
     mutable std::shared_mutex plannerStatsMtx;
     std::unordered_map<common::table_id_t, PlannerTableStats> plannerStatsCache;

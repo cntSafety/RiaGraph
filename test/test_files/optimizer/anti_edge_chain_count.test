@@ -89,3 +89,46 @@
 -STATEMENT MATCH (a:P)-[:K]->(b:P)-[:K]->(c:P)-[:K]->(e:P)-[:K]->(f:P) WHERE NOT EXISTS {MATCH (a)-[:K]-(c)} RETURN count(*)
 ---- 1
 7356501
+
+-CASE AntiEdgeChainUndirectedChainHopsWithSelfLoops
+# Undirected chain hops over a graph with self-loops (and a parallel pair of them on node 2). An
+# undirected hop matches a self-loop once, not once per direction (#188); the arithmetic counted
+# the BWD copy of every self-loop as a second row. Expected values from a Python enumeration
+# (homomorphic, as the engine; each undirected hop takes each relationship once).
+-STATEMENT CREATE NODE TABLE P(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P);
+---- ok
+-STATEMENT UNWIND range(0, 5) AS i CREATE (:P {id: i});
+---- ok
+-STATEMENT UNWIND [[5, 1], [2, 0], [1, 0], [5, 2], [3, 2], [2, 2], [2, 0], [0, 0], [5, 4], [5, 3], [3, 2], [0, 1], [2, 0], [2, 3], [1, 4], [3, 5], [0, 0], [2, 2], [2, 2], [5, 5]] AS e
+           MATCH (x:P {id: e[1]}), (y:P {id: e[2]}) CREATE (x)-[:K]->(y);
+---- ok
+-LOG UndirectedChainSuffix1Neq
+-STATEMENT MATCH (a:P)-[:K]-(b:P)-[:K]-(c:P)-[:K]->(e:P) WHERE NOT EXISTS {MATCH (a)-[:K]-(c)} AND id(a) <> id(c) RETURN count(*)
+---- 1
+186
+-LOG UndirectedChainSuffix1Noneq
+-STATEMENT MATCH (a:P)-[:K]-(b:P)-[:K]-(c:P)-[:K]->(e:P) WHERE NOT EXISTS {MATCH (a)-[:K]-(c)} RETURN count(*)
+---- 1
+237
+-LOG UndirectedChainSuffix2Neq
+-STATEMENT MATCH (a:P)-[:K]-(b:P)-[:K]-(c:P)-[:K]->(e:P)-[:K]->(f:P) WHERE NOT EXISTS {MATCH (a)-[:K]-(c)} AND id(a) <> id(c) RETURN count(*)
+---- 1
+751
+-LOG UndirectedChainSuffix2Noneq
+-STATEMENT MATCH (a:P)-[:K]-(b:P)-[:K]-(c:P)-[:K]->(e:P)-[:K]->(f:P) WHERE NOT EXISTS {MATCH (a)-[:K]-(c)} RETURN count(*)
+---- 1
+1016
+-LOG UndirectedHopDirectedAntiEdge
+# A directed anti-edge need not cover a self-loop row of an undirected hop (here c = b with b -> a,
+# and no a -> b), so that tuple passes and its BWD copy must not be counted a second time.
+-STATEMENT MATCH (a:P)<-[:K]-(b:P)-[:K]-(c:P)-[:K]->(e:P) WHERE NOT EXISTS {MATCH (a)-[:K]->(c)} RETURN count(*)
+---- 1
+296
+-STATEMENT MATCH (a:P)-[:K]-(b:P)-[:K]-(c:P)-[:K]->(e:P) WHERE NOT EXISTS {MATCH (a)-[:K]->(c)} AND id(a) <> id(c) RETURN count(*)
+---- 1
+363
+-STATEMENT MATCH (a:P)-[:K]-(b:P)-[:K]-(c:P)-[:K]->(e:P) WHERE NOT EXISTS {MATCH (a)<-[:K]-(c)} AND id(a) <> id(c) RETURN count(*)
+---- 1
+305

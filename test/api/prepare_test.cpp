@@ -3,6 +3,7 @@
 #include <fstream>
 #include <memory>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "api_test/api_test.h"
@@ -124,6 +125,41 @@ TEST_F(ApiTest, RegexpFullMatchParameterOperand) {
     ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
     ASSERT_TRUE(result->hasNext());
     checkTuple(result->getNext().get(), "x5\n");
+}
+
+// String + binds a parameter of unknown type as a STRING, is NULL for a NULL value and rejects a
+// value of another type, as for a typed operand (#231).
+TEST_F(ApiTest, StringAddParameterOperand) {
+    auto preparedStatement = conn->prepare("RETURN $p + 'x', 'x' + $p");
+    ASSERT_TRUE(preparedStatement->isSuccess()) << preparedStatement->getErrorMessage();
+    auto result = conn->execute(preparedStatement.get(), std::make_pair(std::string("p"), "a"));
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    ASSERT_TRUE(result->hasNext());
+    checkTuple(result->getNext().get(), "ax|xa\n");
+    std::unordered_map<std::string, std::unique_ptr<Value>> params;
+    params["p"] = std::make_unique<Value>(Value::createNullValue(LogicalType::STRING()));
+    result = conn->executeWithParams(preparedStatement.get(), std::move(params));
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    ASSERT_TRUE(result->hasNext());
+    checkTuple(result->getNext().get(), "|\n");
+    result = conn->execute(preparedStatement.get(), std::make_pair(std::string("p"), (int64_t)5));
+    ASSERT_FALSE(result->isSuccess());
+}
+
+// STARTS WITH, ENDS WITH and CONTAINS bind a parameter of unknown type as a STRING, and are NULL
+// for a parameter whose value is not a STRING, as in Neo4j (#216).
+TEST_F(ApiTest, StringPredicateParameterOperand) {
+    auto preparedStatement =
+        conn->prepare("RETURN $p STARTS WITH 'A', 'Alice' ENDS WITH $p, 'Alice' CONTAINS $p");
+    ASSERT_TRUE(preparedStatement->isSuccess()) << preparedStatement->getErrorMessage();
+    auto result = conn->execute(preparedStatement.get(), std::make_pair(std::string("p"), "Al"));
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    ASSERT_TRUE(result->hasNext());
+    checkTuple(result->getNext().get(), "True|False|True\n");
+    result = conn->execute(preparedStatement.get(), std::make_pair(std::string("p"), (int64_t)5));
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    ASSERT_TRUE(result->hasNext());
+    checkTuple(result->getNext().get(), "||\n");
 }
 
 TEST_F(ApiTest, PrepareBool) {
@@ -1524,4 +1560,118 @@ TEST_F(ApiTest, PreparedWriteAfterConstantWith) {
     ASSERT_TRUE(ids->isSuccess()) << ids->getErrorMessage();
     ASSERT_EQ((std::vector<std::string>{"1", "2", "11", "15"}),
         TestHelper::convertResultToString(*ids, true /* checkOutputOrder */));
+}
+
+// A parameter inside a lambda body, a list quantifier being one, used to hit UNREACHABLE_CODE in
+// ParsedParameterExpression::copy(): the binder copies the parsed lambda into its LambdaExpression
+// (cntSafety/RiaGraph#240). Each statement is prepared without a value, as the C API prepares,
+// and executed twice, so the second value must reach the lambda body rather than the first.
+TEST_F(ApiTest, ParameterInsideLambdaBody) {
+    const std::vector<std::tuple<std::string, int64_t, std::string, int64_t, std::string>> cases = {
+        {"RETURN any(x IN [1, 2, 3] WHERE x = $v)", 2, "True", 7, "False"},
+        {"RETURN all(x IN [1, 2, 3] WHERE x < $v)", 4, "True", 3, "False"},
+        {"RETURN none(x IN [1, 2, 3] WHERE x = $v)", 7, "True", 2, "False"},
+        {"RETURN single(x IN [1, 2, 3] WHERE x >= $v)", 3, "True", 2, "False"},
+        {"RETURN list_transform([1, 2, 3], x -> x + $v)", 2, "[3,4,5]", 10, "[11,12,13]"},
+        {"RETURN list_filter([1, 2, 3, 4], x -> x > $v)", 2, "[3,4]", 0, "[1,2,3,4]"},
+        {"RETURN list_reduce([1, 2, 3], (x, y) -> x + y + $v)", 1, "8", 0, "6"},
+        {"RETURN list_transform([1, 2], x -> x * $v) AS r, $v AS v", 3, "[3,6]|3", 5, "[5,10]|5"},
+    };
+    for (auto& [query, first, firstExpected, second, secondExpected] : cases) {
+        auto statement = conn->prepare(query);
+        ASSERT_TRUE(statement->isSuccess()) << query << ": " << statement->getErrorMessage();
+        for (auto [value, expected] :
+            {std::pair{first, firstExpected}, std::pair{second, secondExpected}}) {
+            auto result = conn->executeWithParams(statement.get(), paramMap("v", value));
+            ASSERT_TRUE(result->isSuccess()) << query << ": " << result->getErrorMessage();
+            ASSERT_EQ(std::vector<std::string>{expected},
+                TestHelper::convertResultToString(*result))
+                << query << " with $v = " << value;
+        }
+    }
+    // Prepared with the value, as the Python API prepares.
+    auto prepared =
+        conn->prepareWithParams("RETURN any(x IN [1, 2, 3] WHERE x = $v)", paramMap("v", 2));
+    ASSERT_TRUE(prepared->isSuccess()) << prepared->getErrorMessage();
+    for (auto [value, expected] : {std::pair{2, "True"}, std::pair{5, "False"}}) {
+        auto result = conn->executeWithParams(prepared.get(), paramMap("v", value));
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        ASSERT_EQ(std::vector<std::string>{expected}, TestHelper::convertResultToString(*result));
+    }
+}
+
+// The quantifier over node properties, in WHERE and in RETURN, as the issue found it.
+TEST_F(ApiTest, ParameterInsideListQuantifierOverProperties) {
+    ASSERT_TRUE(
+        conn->query("CREATE NODE TABLE LP(id INT64, grp INT64, PRIMARY KEY(id))")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE (:LP {id: 1, grp: 3}), (:LP {id: 2, grp: 5}), "
+                            "(:LP {id: 6, grp: 2})")
+                    ->isSuccess());
+    auto filter = conn->prepare(
+        "MATCH (n:LP) WHERE any(x IN [n.grp, n.id] WHERE x = $v + 1) RETURN n.id ORDER BY n.id");
+    ASSERT_TRUE(filter->isSuccess()) << filter->getErrorMessage();
+    auto result = conn->executeWithParams(filter.get(), paramMap("v", 1));
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    ASSERT_EQ((std::vector<std::string>{"2", "6"}),
+        TestHelper::convertResultToString(*result, true /* checkOutputOrder */));
+    result = conn->executeWithParams(filter.get(), paramMap("v", 4));
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    ASSERT_EQ((std::vector<std::string>{"2"}),
+        TestHelper::convertResultToString(*result, true /* checkOutputOrder */));
+
+    auto project = conn->prepare(
+        "MATCH (n:LP) RETURN n.id, all(x IN [n.grp, n.id] WHERE x < $v) ORDER BY n.id");
+    ASSERT_TRUE(project->isSuccess()) << project->getErrorMessage();
+    result = conn->executeWithParams(project.get(), paramMap("v", 6));
+    ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+    ASSERT_EQ((std::vector<std::string>{"1|True", "2|True", "6|False"}),
+        TestHelper::convertResultToString(*result, true /* checkOutputOrder */));
+}
+
+// A macro argument is copied into each place the macro body uses it, so a parameter passed to a
+// macro went through the same copy().
+TEST_F(ApiTest, ParameterAsMacroArgument) {
+    ASSERT_TRUE(conn->query("CREATE MACRO addOne(a) AS a + 1")->isSuccess());
+    auto statement =
+        conn->prepare("RETURN addOne($p), list_transform([1, 2], x -> addOne(x) + $p)");
+    ASSERT_TRUE(statement->isSuccess()) << statement->getErrorMessage();
+    for (auto [value, expected] : {std::pair{4, "5|[6,7]"}, std::pair{10, "11|[12,13]"}}) {
+        auto result = conn->executeWithParams(statement.get(), paramMap("p", value));
+        ASSERT_TRUE(result->isSuccess()) << result->getErrorMessage();
+        ASSERT_EQ(std::vector<std::string>{expected}, TestHelper::convertResultToString(*result));
+    }
+}
+
+// A DEFAULT and a macro body are stored in the catalog, where a parameter of the defining
+// statement has no value. The binder rejects one in either, also when a value is supplied; the
+// e2e test exceptions/binder/binder_error.test covers the statements run without a value.
+TEST_F(ApiTest, ParameterInDefaultOrMacroBodyIsRejected) {
+    ASSERT_TRUE(conn->query("CREATE NODE TABLE PD(id INT64, PRIMARY KEY(id))")->isSuccess());
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        {"ALTER TABLE PD ADD v INT64 DEFAULT $p",
+            "Binder exception: Cannot use parameter $p in the DEFAULT value of property v."},
+        {"ALTER TABLE PD ADD v INT64 DEFAULT 1 + $p",
+            "Binder exception: Cannot use parameter $p in the DEFAULT value of property v."},
+        {"CREATE NODE TABLE PD2(id INT64, v INT64 DEFAULT $p, PRIMARY KEY(id))",
+            "Binder exception: Cannot use parameter $p in the DEFAULT value of property v."},
+        {"CREATE REL TABLE PDR(FROM PD TO PD, w INT64[] DEFAULT [$p])",
+            "Binder exception: Cannot use parameter $p in the DEFAULT value of property w."},
+        {"CREATE MACRO withParam(a) AS a + $p",
+            "Binder exception: Cannot use parameter $p in the body of macro WITHPARAM."},
+        {"CREATE MACRO withParam(a, b := 1) AS list_transform([a, b], x -> x + $p)",
+            "Binder exception: Cannot use parameter $p in the body of macro WITHPARAM."},
+    };
+    for (auto& [query, expected] : cases) {
+        auto prepared = conn->prepareWithParams(query, paramMap("p", 1));
+        ASSERT_FALSE(prepared->isSuccess()) << query;
+        ASSERT_EQ(expected, prepared->getErrorMessage()) << query;
+        auto unbound = conn->prepare(query);
+        ASSERT_FALSE(unbound->isSuccess()) << query;
+        ASSERT_EQ(expected, unbound->getErrorMessage()) << query;
+    }
+    // Nothing was created: the table has no property v and neither macro nor table exists.
+    ASSERT_TRUE(conn->query("ALTER TABLE PD ADD v INT64 DEFAULT 1")->isSuccess());
+    ASSERT_TRUE(conn->query("CREATE MACRO withParam(a) AS a + 1")->isSuccess());
+    auto result = conn->query("RETURN withParam(1)");
+    ASSERT_EQ(std::vector<std::string>{"2"}, TestHelper::convertResultToString(*result));
 }

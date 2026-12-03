@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.15)
 
-project(RiaG VERSION 0.43.0 LANGUAGES CXX C)
+project(RiaG VERSION 0.44.0 LANGUAGES CXX C)
 
 option(SINGLE_THREADED "Single-threaded mode" FALSE)
 if(SINGLE_THREADED)
@@ -342,40 +342,12 @@ if(${ENABLE_UBSAN})
     if(MSVC)
         message(FATAL_ERROR "Undefined behavior sanitizer is not supported on MSVC")
     else()
-        # Alignment checks are disabled: factorized-table tuples and overflow buffers pack
-        # data without padding, so misaligned accesses are pervasive by design and are
-        # handled via memcpy where it matters. Append -fno-sanitize=alignment after
-        # -fsanitize=undefined so it takes effect regardless of CFLAGS/CXXFLAGS ordering.
-        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fsanitize=undefined -fno-sanitize=alignment -fno-omit-frame-pointer")
-        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fsanitize=undefined -fno-sanitize=alignment -fno-omit-frame-pointer")
+        # Alignment is checked too: values packed in factorized-table tuples and overflow
+        # buffers are read and written with memcpy, and the aggregate states, which are used
+        # in place, get aligned columns (#58).
+        set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fsanitize=undefined -fno-omit-frame-pointer")
+        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fsanitize=undefined -fno-omit-frame-pointer")
     endif()
-endif()
-
-option(ENABLE_MEMORY_SANITIZER "Enable memory sanitizer (clang only; needs an MSan-instrumented libc++)." FALSE)
-if(${ENABLE_MEMORY_SANITIZER})
-    if(MSVC OR NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        message(FATAL_ERROR "Memory sanitizer requires clang")
-    endif()
-    # MSan is all-or-nothing: any translation unit left uninstrumented hands the
-    # rest of the program values it cannot reason about, and those surface as
-    # false reports. So unlike the sanitizers above, this one instruments C as
-    # well as C++ - third_party carries a lot of C - and the toolchain must
-    # supply an instrumented libc++ too (see verification/fuzz/Dockerfile).
-    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fsanitize=memory -fsanitize-memory-track-origins=2 -fno-omit-frame-pointer")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fsanitize=memory -fsanitize-memory-track-origins=2 -fno-omit-frame-pointer")
-endif()
-
-option(ENABLE_FUZZER "Build libFuzzer targets in test/fuzz (requires clang)." FALSE)
-if(${ENABLE_FUZZER})
-    if(MSVC OR NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        message(FATAL_ERROR "ENABLE_FUZZER requires clang; libFuzzer exists under neither GCC nor MSVC")
-    endif()
-    # The engine gets the coverage instrumentation, not the driver: only the
-    # executables in test/fuzz link -fsanitize=fuzzer, which is what supplies
-    # main(). Adding the driver here instead would give every target in the
-    # tree a second main() and fail to link.
-    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fsanitize=fuzzer-no-link")
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fsanitize=fuzzer-no-link")
 endif()
 
 if(${ENABLE_RUNTIME_CHECKS})
@@ -612,14 +584,6 @@ if (${BUILD_TESTS} OR ${BUILD_EXTENSION_TESTS})
 elseif (${BUILD_BENCHMARK})
     add_subdirectory(test/test_helper)
 endif ()
-
-if(${ENABLE_FUZZER})
-    # Deliberately not inside test/CMakeLists.txt. That directory pulls in gtest
-    # and the whole e2e suite, none of which the fuzz targets need, and it is
-    # gated on BUILD_TESTS - so a fuzz build would have to build the test suite
-    # under a sanitizer just to reach two executables.
-    add_subdirectory(test/fuzz)
-endif()
 endif ()
 
 if(BUILD_RIAG OR BUILD_SHELL OR BUILD_JAVA OR BUILD_NODEJS OR BUILD_PYTHON OR BUILD_BENCHMARK OR BUILD_WAL_DUMP OR BUILD_WASM)

@@ -64,6 +64,12 @@ public:
     common::transaction_t namespaceReclaimHorizon() const {
         return cachedHorizon.load(std::memory_order_acquire);
     }
+    // The number of open transactions, nonblocking like namespaceReclaimHorizon(). A
+    // transaction that reads 1 while it is open is the only one: every transaction that began
+    // before its last publish is registered, and any that begins later sees what it published.
+    size_t openTransactionCount() const {
+        return cachedOpenTxnCount.load(std::memory_order_acquire);
+    }
     // Start timestamps of all currently open transactions. Brief lock acquisition.
     std::vector<common::transaction_t> snapshotOpenStartTSs();
     // Pin behind the snapshot horizon: the minimum open start timestamp, the transaction
@@ -125,6 +131,8 @@ private:
     // Cached minimum over openTxnStartTS; INVALID_TRANSACTION when no transaction is open.
     // Open-transaction counts are small, so a full rescan on erase is trivial.
     std::atomic<common::transaction_t> cachedHorizon{common::INVALID_TRANSACTION};
+    // openTxnStartTS.size(), kept with cachedHorizon.
+    std::atomic<size_t> cachedOpenTxnCount{0};
     common::transaction_t lastTransactionID;
     // Atomic so checkpointNoLock() can snapshot it without taking
     // mtxForSerializingPublicFunctionCalls while it holds the write gate (see the lock order

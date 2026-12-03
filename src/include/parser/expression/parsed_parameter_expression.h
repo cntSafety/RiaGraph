@@ -18,7 +18,15 @@ public:
         UNREACHABLE_CODE;
     }
 
-    inline std::unique_ptr<ParsedExpression> copy() const override { UNREACHABLE_CODE; }
+    // A lambda body is copied into its bound LambdaExpression, and a macro argument into each
+    // place the macro body uses it, so a parameter in either is copied while binding. A parameter
+    // is never serialized: the binder rejects one in a DEFAULT and in a macro body, the two
+    // parsed expressions the catalog stores.
+    inline std::unique_ptr<ParsedExpression> copy() const override {
+        auto result = std::make_unique<ParsedParameterExpression>(parameterName, rawName);
+        result->setAlias(alias);
+        return result;
+    }
 
 private:
     void serializeInternal(common::Serializer&) const override { UNREACHABLE_CODE; }

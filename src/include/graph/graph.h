@@ -52,6 +52,21 @@ public:
 
         uint64_t size() const { return selVector.getSelSize(); }
 
+        // Omit the neighbours equal to nodeID from this chunk.
+        void removeNbr(common::nodeID_t nodeID) {
+            const auto selSize = selVector.getSelSize();
+            auto buffer = selVector.getMutableBuffer();
+            common::sel_t selectedSize = 0;
+            for (auto i = 0u; i < selSize; ++i) {
+                const auto pos = selVector[i];
+                buffer[selectedSize] = pos;
+                selectedSize += nbrNodes[pos] != nodeID;
+            }
+            if (selectedSize != selSize) {
+                selVector.setToFiltered(selectedSize);
+            }
+        }
+
     private:
         Chunk(std::span<const common::nodeID_t> nbrNodes, common::SelectionVector& selVector,
             std::span<const std::shared_ptr<common::ValueVector>> propertyVectors);

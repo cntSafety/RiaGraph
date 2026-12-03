@@ -294,9 +294,89 @@ True
 {a: 1, b: 2}
 {a: 3, b: 4}
 
-# UNION requires identical column types (as for scalars: RETURN 1 UNION ALL RETURN 2.5 is an
-# error too). Maps with another key order used to be mixed up by position; now it is an error.
+# UNION combines the column types by name, like a list literal (cntSafety/RiaGraph#219; more
+# in union/union_type_coercion.test).
 -LOG UnionAllReorderedKeys
 -STATEMENT RETURN {a: 1, b: 2} AS m UNION ALL RETURN {b: 3, a: 4} AS m
+---- 2
+{a: 1, b: 2}
+{a: 4, b: 3}
+
+-CASE MapByNameKeyCase
+
+# cntSafety/RiaGraph#218: map keys are case-sensitive, as in Neo4j. a and A are two keys,
+# when maps are combined (list literal, coalesce, CASE, comparison) and when a key is looked up.
+-LOG CombineKeysInAnotherCase
+-STATEMENT RETURN [{a: 1}, {A: 2}]
+---- 1
+[{a: 1, A: },{a: , A: 2}]
+-STATEMENT RETURN coalesce(NULL, {a: 1}, {A: 2})
+---- 1
+{a: 1, A: }
+-STATEMENT RETURN CASE WHEN 1 = 1 THEN {a: 1} ELSE {A: 2} END AS c
+---- 1
+{a: 1, A: }
+-STATEMENT UNWIND [{a: 1}, {A: 2}] AS m RETURN m.a, m.A
+---- 2
+1|
+|2
+
+-LOG CompareKeysInAnotherCase
+-STATEMENT RETURN {a: 1} = {A: 1}, {a: 1} <> {A: 1}, {a: 1} = {a: 1}
+---- 1
+False|True|True
+
+-LOG LookupKeysInAnotherCase
+-STATEMENT RETURN {a: 1, A: 2}, {a: 1, A: 2}.a, {a: 1, A: 2}.A, struct_extract({a: 1, A: 2}, 'A')
+---- 1
+{a: 1, A: 2}|1|2|2
+-STATEMENT RETURN {a: 1}.A
+---- error
+Binder exception: Invalid struct field name: A.
+
+-LOG CastKeysInAnotherCase
+-STATEMENT RETURN CAST({a: 1} AS STRUCT(A INT64))
+---- error
+Conversion exception: Unsupported casting function from STRUCT(a INT64) to STRUCT(A INT64): field a does not exist in the target STRUCT. STRUCT fields are matched by name.
+-STATEMENT RETURN CAST('{a: 1, A: 2}' AS STRUCT(a INT64, A INT64))
+---- 1
+{a: 1, A: 2}
+
+-LOG StructColumnKeysInAnotherCase
+-STATEMENT CREATE NODE TABLE K(id INT64, Name STRING, s STRUCT(x INT64, X INT64), PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE (:K {id: 1, Name: 'k', s: {X: 2, x: 1}})
+---- ok
+-STATEMENT MATCH (k:K) RETURN k.s, k.s.x, k.s.X
+---- 1
+{x: 1, X: 2}|1|2
+# Property names are catalog names and stay case-insensitive, also through a NODE value.
+-STATEMENT MATCH (k:K) WITH collect(k) AS ks UNWIND ks AS k2 RETURN k2.name, k2.NAME
+---- 1
+k|k
+-STATEMENT MATCH (k:K) RETURN k.NAME, properties(collect(k), 'name')
+---- 1
+k|[k]
+
+-LOG ParquetKeyCase
+# A MAP read from Parquet has the same type as any other MAP: its internal entry fields are KEY and
+# VALUE whatever the file calls them (key and value in the Parquet spec).
+-STATEMENT CREATE NODE TABLE M(id INT64, m MAP(STRING, INT64), s STRUCT(id INT64, ID INT64), PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE (:M {id: 1, m: map(['k'], [1]), s: {ID: 2, id: 1}})
+---- ok
+-STATEMENT COPY (MATCH (x:M) RETURN x.id AS id, x.m AS m, x.s AS s) TO '${DATABASE_PATH}/key_case.parquet'
+---- ok
+-STATEMENT CREATE NODE TABLE M2(id INT64, m MAP(STRING, INT64), s STRUCT(id INT64, ID INT64), PRIMARY KEY(id))
+---- ok
+-STATEMENT COPY M2 FROM '${DATABASE_PATH}/key_case.parquet'
+---- ok
+-STATEMENT MATCH (x:M2) RETURN x.m, x.s, x.s.ID
+---- 1
+{k=1}|{id: 1, ID: 2}|2
+# A Parquet struct field id does not fill a declared field ID.
+-STATEMENT CREATE NODE TABLE M3(id INT64, m MAP(STRING, INT64), s STRUCT(ID INT64), PRIMARY KEY(id))
+---- ok
+-STATEMENT COPY M3 FROM '${DATABASE_PATH}/key_case.parquet'
 ---- error(regex)
-^Binder exception: .*STRUCT\(a INT64, b INT64\).*$
+^.*field id does not exist in the target STRUCT\. STRUCT fields are matched by name\.$

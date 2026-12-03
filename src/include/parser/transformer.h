@@ -57,6 +57,8 @@ public:
     std::unique_ptr<Statement> transformNamespaceStatement(
         CypherParser::IC_NamespaceStatementContext& ctx);
     NamespaceSelector transformNamespaceList(CypherParser::IC_NamespaceListContext& ctx);
+    NamespaceSelector transformNamespaceScope(CypherParser::IC_NamespaceScopeContext& ctx);
+    static std::string transformParameterName(CypherParser::OC_ParameterContext& ctx);
     NamespaceMove transformNamespaceMove(CypherParser::OC_SetItemContext& ctx);
 
     std::unique_ptr<ParsedExpression> transformWhere(CypherParser::OC_WhereContext& ctx);

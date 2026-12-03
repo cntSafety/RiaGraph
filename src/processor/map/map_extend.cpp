@@ -128,15 +128,22 @@ static std::vector<ScanRelTableInfo> populateRelTableCollectionScanner(table_id_
             }
         } break;
         case ExtendDirection::BOTH: {
-            if (isRelTableQualifies(ExtendDirection::FWD, srcTableID, dstTableID, boundNodeTableID,
-                    nbrTableISet)) {
+            const auto scanFwd = isRelTableQualifies(ExtendDirection::FWD, srcTableID, dstTableID,
+                boundNodeTableID, nbrTableISet);
+            const auto scanBwd = isRelTableQualifies(ExtendDirection::BWD, srcTableID, dstTableID,
+                boundNodeTableID, nbrTableISet);
+            if (scanFwd) {
                 scanInfos.push_back(getRelTableScanInfo(entry, RelDataDirection::FWD, relTable,
                     shouldScanNbrID, properties, columnPredicates, clientContext));
             }
-            if (isRelTableQualifies(ExtendDirection::BWD, srcTableID, dstTableID, boundNodeTableID,
-                    nbrTableISet)) {
+            if (scanBwd) {
+                // Both halves over one table means FROM = TO = the bound node's table, the only
+                // case where a rel can be a self-loop. The FWD half emits it already, so the BWD
+                // half drops it, which needs the neighbour ID even when nothing above reads it.
+                auto skipSelfLoops = scanFwd;
                 scanInfos.push_back(getRelTableScanInfo(entry, RelDataDirection::BWD, relTable,
-                    shouldScanNbrID, properties, columnPredicates, clientContext));
+                    shouldScanNbrID || skipSelfLoops, properties, columnPredicates, clientContext));
+                scanInfos.back().skipSelfLoops = skipSelfLoops;
             }
         } break;
         default:

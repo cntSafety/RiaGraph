@@ -194,6 +194,10 @@ public:
     void planRegularMatch(const binder::QueryGraphCollection& queryGraphCollection,
         const binder::expression_vector& predicates, LogicalPlan& leftPlan,
         std::shared_ptr<binder::BoundJoinHintNode> hint);
+    // planRegularMatch for a pattern of several disconnected parts: joins them onto the left
+    // plan one at a time instead of cross-producting them first.
+    void planRegularMatchPerQueryGraph(const binder::QueryGraphCollection& queryGraphCollection,
+        const binder::expression_vector& predicates, LogicalPlan& leftPlan);
     void planSubquery(const std::shared_ptr<binder::Expression>& subquery, LogicalPlan& outerPlan);
     void planSubqueryIfNecessary(std::shared_ptr<binder::Expression> expression, LogicalPlan& plan);
 
@@ -407,6 +411,9 @@ public:
     void appendAccumulate(common::AccumulateType accumulateType,
         const binder::expression_vector& flatExprs, std::shared_ptr<binder::Expression> mark,
         LogicalPlan& plan);
+    // Before a plan is materialized: project a placeholder if nothing is in scope, so that its
+    // rows have a column to be stored in.
+    void appendPlaceholderIfScopeIsEmpty(LogicalPlan& plan);
 
     void appendDummyScan(LogicalPlan& plan);
 

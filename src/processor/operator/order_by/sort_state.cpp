@@ -113,7 +113,11 @@ PayloadScanner::PayloadScanner(MergedKeyBlocks* keyBlockToScan,
     if (!hasUnflatColInPayload) {
         tuplesToRead = std::make_unique<uint8_t*[]>(DEFAULT_VECTOR_CAPACITY);
     }
-    nextTupleIdxToReadInMergedKeyBlock = skipNumber == UINT64_MAX ? 0 : skipNumber;
+    // A SKIP past the last sorted row leaves nothing to read; start at the end, not beyond it,
+    // where BlockPtrInfo would address a key block that does not exist (ORDER BY x SKIP 5 LIMIT 1
+    // over four rows).
+    nextTupleIdxToReadInMergedKeyBlock =
+        skipNumber == UINT64_MAX ? 0 : std::min(skipNumber, this->keyBlockToScan->getNumTuples());
     endTuplesIdxToReadInMergedKeyBlock =
         limitNumber == UINT64_MAX ? this->keyBlockToScan->getNumTuples() :
                                     std::min(nextTupleIdxToReadInMergedKeyBlock + limitNumber,

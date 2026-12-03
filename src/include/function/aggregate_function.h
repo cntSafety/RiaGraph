@@ -11,12 +11,26 @@ namespace riag {
 namespace function {
 
 struct AggregateState {
+    // Hash aggregation keeps the states in factorized-table tuples and uses them there in place,
+    // through a typed pointer, so their columns are placed at this alignment. It has to be at
+    // least the alignment of every state type: their widest members are the vtable pointer,
+    // std::vector, 64-bit values and int128_t, uint128_t, string_t, which are made of 64-bit words.
+    static constexpr uint32_t ALIGNMENT = 8;
     virtual uint32_t getStateSize() const = 0;
     virtual void writeToVector(common::ValueVector* outputVector, uint64_t pos) = 0;
     virtual ~AggregateState() = default;
     template<class TARGET>
     const TARGET& constCast() const {
         return common::dynamic_cast_checked<const TARGET&>(*this);
+    }
+
+protected:
+    // What every getStateSize() returns: the state's size, checked against ALIGNMENT.
+    template<class STATE>
+    static constexpr uint32_t getSizeOf(const STATE& /*state*/) {
+        static_assert(alignof(STATE) <= ALIGNMENT,
+            "aggregate state needs a stricter alignment than its factorized-table column has");
+        return sizeof(STATE);
     }
 };
 

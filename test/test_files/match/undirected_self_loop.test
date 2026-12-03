@@ -1,0 +1,256 @@
+-DATASET CSV empty
+
+--
+
+# An undirected relationship pattern matches a self-loop once (#188). A self-loop is one
+# relationship, and its two directions are the same binding (openCypher TCK, "Matching a
+# self-loop with an undirected relationship pattern"; Neo4j agrees). It is stored in both the
+# FWD and the BWD adjacency list, and the undirected extend and the undirected recursive join
+# scan both, so every plan shape below emitted it twice. Expected values are Neo4j's.
+-CASE UndirectedSelfLoopSingleHop
+-STATEMENT CREATE NODE TABLE N(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM N TO N, w INT64);
+---- ok
+-STATEMENT CREATE (a:N {id: 1})-[:K {w: 1}]->(a);
+---- ok
+-STATEMENT MATCH (a:N {id: 1}) CREATE (a)-[:K {w: 2}]->(:N {id: 2});
+---- ok
+-LOG IssueReproducer
+-STATEMENT MATCH ()-[r:K]-() RETURN count(*);
+---- 1
+3
+-STATEMENT MATCH (a)-[r:K]-(a) RETURN count(*);
+---- 1
+1
+-STATEMENT MATCH (a)-[r:K]-(b) RETURN a.id, b.id, r.w;
+---- 3
+1|1|1
+1|2|2
+2|1|2
+-STATEMENT MATCH (a)-[r:K]-(b) WHERE a.id = 1 RETURN count(*);
+---- 1
+2
+-STATEMENT MATCH (a:N {id: 1}) RETURN COUNT { MATCH (a)-[:K]-() };
+---- 1
+2
+-STATEMENT MATCH (a:N) RETURN a.id, COUNT { MATCH (a)-[:K]-() };
+---- 2
+1|2
+2|1
+-STATEMENT MATCH (a:N) WHERE COUNT { MATCH (a)-[:K]-() } = 2 RETURN a.id;
+---- 1
+1
+-STATEMENT MATCH (a:N) WHERE EXISTS { MATCH (a)-[:K]-(a) } RETURN a.id;
+---- 1
+1
+-STATEMENT MATCH (a:N {id: 1})-[r:K]-(b) RETURN sum(r.w);
+---- 1
+3
+-LOG RelIDNotRead
+# Nothing above the extend reads the neighbour, so the scan has to fetch it for the check.
+-STATEMENT MATCH (a:N)-[:K]-() RETURN count(*);
+---- 1
+3
+-STATEMENT MATCH (a:N)-[:K]-() RETURN a.id, count(*);
+---- 2
+1|2
+2|1
+-LOG Directed
+-STATEMENT MATCH (a)-[r:K]->(a) RETURN count(*);
+---- 1
+1
+-STATEMENT MATCH (a)<-[r:K]-(a) RETURN count(*);
+---- 1
+1
+-STATEMENT MATCH ()-[r:K]->() RETURN count(*);
+---- 1
+2
+-LOG HashJoin
+-STATEMENT MATCH (a:N)-[e:K]-(b:N) HINT a JOIN (e JOIN b) RETURN count(*);
+---- 1
+3
+-STATEMENT MATCH (a:N)-[e:K]-(b:N) HINT b JOIN (e JOIN a) RETURN count(*);
+---- 1
+3
+-STATEMENT MATCH (a:N)-[e:K]-(b:N) HINT (a JOIN e) JOIN b RETURN a.id, b.id;
+---- 3
+1|1
+1|2
+2|1
+-LOG OptionalMatch
+-STATEMENT MATCH (a:N) OPTIONAL MATCH (a)-[r:K]-(a) RETURN a.id, r.w;
+---- 2
+1|1
+2|
+-LOG AfterCheckpoint
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH ()-[r:K]-() RETURN count(*);
+---- 1
+3
+-STATEMENT MATCH (a)-[r:K]-(a) RETURN count(*);
+---- 1
+1
+-LOG Uncommitted
+# The self-loop lives in the transaction's local storage only.
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (b:N {id: 2}) CREATE (b)-[:K {w: 3}]->(b);
+---- ok
+-STATEMENT MATCH (a)-[r:K]-(a) RETURN a.id, r.w;
+---- 2
+1|1
+2|3
+-STATEMENT MATCH ()-[r:K]-() RETURN count(*);
+---- 1
+4
+-STATEMENT ROLLBACK;
+---- ok
+
+-CASE UndirectedSelfLoopIntersect
+# An all-undirected triangle through the forced Intersect (WCOJ), hash-join and planner-chosen
+# plans. Every leg has its own rel table, so relationship uniqueness cannot change the answer;
+# the self-loops are K on 1 (leg e1) and L on 0 (the closing leg e3). Brute-force rows.
+-STATEMENT CREATE NODE TABLE P(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM P TO P);
+---- ok
+-STATEMENT CREATE REL TABLE J(FROM P TO P);
+---- ok
+-STATEMENT CREATE REL TABLE L(FROM P TO P);
+---- ok
+-STATEMENT UNWIND range(0, 2) AS i CREATE (:P {id: i});
+---- ok
+-STATEMENT UNWIND [[0, 1], [1, 1]] AS e MATCH (x:P {id: e[1]}), (y:P {id: e[2]}) CREATE (x)-[:K]->(y);
+---- ok
+-STATEMENT UNWIND [[1, 0], [1, 2]] AS e MATCH (x:P {id: e[1]}), (y:P {id: e[2]}) CREATE (x)-[:J]->(y);
+---- ok
+-STATEMENT UNWIND [[0, 0], [0, 2], [2, 1]] AS e MATCH (x:P {id: e[1]}), (y:P {id: e[2]}) CREATE (x)-[:L]->(y);
+---- ok
+-LOG PlannerChoice
+-STATEMENT MATCH (a:P)-[e1:K]-(b:P)-[e2:J]-(c:P), (a)-[e3:L]-(c) RETURN a.id, b.id, c.id;
+---- 3
+0|1|0
+0|1|2
+1|1|2
+-LOG ForcedIntersect
+-STATEMENT MATCH (a:P)-[e1:K]-(b:P)-[e2:J]-(c:P), (a)-[e3:L]-(c)
+           HINT (((a JOIN e1) JOIN b) MULTI_JOIN e2 MULTI_JOIN e3) JOIN c
+           RETURN a.id, b.id, c.id;
+---- 3
+0|1|0
+0|1|2
+1|1|2
+-LOG HashJoin
+-STATEMENT MATCH (a:P)-[e1:K]-(b:P)-[e2:J]-(c:P), (a)-[e3:L]-(c)
+           HINT ((((a JOIN e1) JOIN b) JOIN e2) JOIN c) JOIN e3
+           RETURN a.id, b.id, c.id;
+---- 3
+0|1|0
+0|1|2
+1|1|2
+
+-CASE UndirectedSelfLoopRelGroups
+# Several rel tables in one pattern, and one rel table with several FROM/TO pairs: only the
+# pairs from a node table to itself can hold a self-loop.
+-STATEMENT CREATE NODE TABLE N(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE NODE TABLE Q(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM N TO N);
+---- ok
+-STATEMENT CREATE REL TABLE L(FROM N TO N);
+---- ok
+-STATEMENT CREATE REL TABLE M(FROM N TO N, FROM N TO Q, FROM Q TO Q);
+---- ok
+-STATEMENT CREATE (a:N {id: 1})-[:K]->(a);
+---- ok
+-STATEMENT MATCH (a:N {id: 1}) CREATE (a)-[:K]->(:N {id: 2});
+---- ok
+-STATEMENT MATCH (b:N {id: 2}) CREATE (b)-[:L]->(b);
+---- ok
+-STATEMENT MATCH (a:N {id: 1}) CREATE (a)-[:M]->(a), (a)-[:M]->(:Q {id: 9});
+---- ok
+-STATEMENT MATCH (q:Q {id: 9}) CREATE (q)-[:M]->(q);
+---- ok
+-STATEMENT MATCH (a)-[r:K|L]-(a) RETURN a.id, label(r);
+---- 2
+1|K
+2|L
+-STATEMENT MATCH (a:N)-[r:K|L]-(b:N) RETURN count(*);
+---- 1
+4
+-STATEMENT MATCH (a)-[r:M]-(b) RETURN a.id, b.id;
+---- 4
+1|1
+1|9
+9|1
+9|9
+-STATEMENT MATCH (a)-[r]-(a) RETURN a.id, label(r);
+---- 4
+1|K
+1|M
+2|L
+9|M
+-STATEMENT MATCH (a)-[r]-(b) RETURN count(*);
+---- 1
+8
+
+-CASE UndirectedSelfLoopRecursive
+# Variable-length and shortest paths traverse a self-loop once, in every path semantic.
+# Graph: a self-loop on 1, and 1 -> 2.
+-STATEMENT CREATE NODE TABLE N(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE K(FROM N TO N);
+---- ok
+-STATEMENT CREATE (a:N {id: 1})-[:K]->(a);
+---- ok
+-STATEMENT MATCH (a:N {id: 1}) CREATE (a)-[:K]->(:N {id: 2});
+---- ok
+-LOG Walk
+# Length 1: loop, 1-2. Length 2: loop+loop, loop+1-2, 1-2+2-1.
+-STATEMENT MATCH (a:N {id: 1})-[:K*1..1]-(b) RETURN count(*);
+---- 1
+2
+-STATEMENT MATCH (a:N {id: 1})-[:K*1..1]-(a) RETURN count(*);
+---- 1
+1
+-STATEMENT MATCH (a:N {id: 1})-[:K*1..2]-(b) RETURN b.id, count(*);
+---- 2
+1|3
+2|2
+-STATEMENT MATCH (a:N {id: 1})-[:K*1..2]->(b) RETURN b.id, count(*);
+---- 2
+1|2
+2|2
+-LOG Trail
+# No relationship twice: loop, 1-2, loop+1-2.
+-STATEMENT MATCH (a:N {id: 1})-[:K* TRAIL 1..2]-(b) RETURN b.id, count(*);
+---- 2
+1|1
+2|2
+-STATEMENT MATCH (a:N {id: 1})-[:K* TRAIL 1..3]-(b) RETURN count(*);
+---- 1
+3
+-LOG Acyclic
+# One hop has no intermediate node to repeat: the loop and 1-2, once each.
+-STATEMENT MATCH (a:N {id: 1})-[:K* ACYCLIC 1..1]-(b) RETURN b.id, count(*);
+---- 2
+1|1
+2|1
+-LOG Paths
+-STATEMENT MATCH p = (a:N {id: 1})-[:K*1..1]-(b) RETURN b.id, length(p);
+---- 2
+1|1
+2|1
+-LOG Shortest
+-STATEMENT MATCH p = (a:N {id: 1})-[:K* SHORTEST 1..3]-(b:N {id: 2}) RETURN length(p);
+---- 1
+1
+-STATEMENT MATCH p = (a:N {id: 1})-[:K* ALL SHORTEST 1..3]-(b:N {id: 2}) RETURN count(*);
+---- 1
+1
+-STATEMENT MATCH p = (a:N {id: 2})-[:K* ALL SHORTEST 1..3]-(b:N {id: 1}) RETURN length(p), count(*);
+---- 1
+1|1

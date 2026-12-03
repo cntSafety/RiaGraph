@@ -248,6 +248,7 @@ void Checkpointer::writeCheckpoint() {
 
     acquireCheckpointLocks();
     checkpointTargets = collectCheckpointTargets();
+    headerPageRangesWritten.clear();
 
     for (const auto& target : checkpointTargets) {
         const auto rotated = target.storageManager == mainStorageManager &&
@@ -300,6 +301,7 @@ void Checkpointer::beginCheckpoint(common::transaction_t snapshotTimestamp,
     openStartTSs = std::move(openStartTSs_);
     pinningTxnID = pinningTxnID_;
     checkpointTargets = collectCheckpointTargets();
+    headerPageRangesWritten.clear();
 
     // A held-open reader pins the WAL: rotating now would orphan the frozen records its
     // snapshot may still need, and the next checkpoint refuses to overwrite a leftover
@@ -381,6 +383,9 @@ void Checkpointer::persistPartitionChildFiles() {
         const auto pagesForPageManager = pageManager.estimatePagesNeededForSerialize();
         const auto allocatedPages =
             pageManager.allocatePageRange(writer->getNumPagesToFlush() + pagesForPageManager);
+        // The child's header phase, handed back like the main file's if the checkpoint fails
+        // (rollbackHeaderPageRanges).
+        headerPageRangesWritten[sm].push_back(allocatedPages);
         pageManager.serialize(ser);
         writer->flush(allocatedPages, pageManager.getDataFH(), sm->getShadowFile());
 
@@ -419,16 +424,19 @@ void Checkpointer::postCheckpointCleanup(bool canResetPageManagerToCurrent) try 
     }
     mainStorageManager->finalizeCheckpoint(clientContext);
     for (const auto& target : checkpointTargets) {
+        target.storageManager->setUncommittedCheckpointStorage(false);
         if (target.storageManager == mainStorageManager) {
             continue;
         }
         target.storageManager->finalizeCheckpoint(clientContext);
     }
-    // Finalize partition children's page managers: their allocations were committed when the
-    // main header was written and their shadow pages applied.
+    // Finalize partition children: their allocations were committed when the main header was
+    // written and their shadow pages applied. Their tables publish what the checkpoint staged
+    // too, as the main file's do: a primary-key index that never publishes keeps its inserts
+    // pending, and every later checkpoint merges them into the index again.
     if (auto* dbManager = main::DatabaseManager::Get(clientContext)) {
         for (auto* sm : dbManager->getPartitionStorageRegistry()->getAllManagers()) {
-            sm->getDataFH()->getPageManager()->finalizeCheckpoint();
+            sm->finalizeCheckpoint(clientContext);
         }
     }
     auto bufferManager = MemoryManager::Get(clientContext)->getBufferManager();
@@ -548,6 +556,10 @@ bool Checkpointer::checkpointStorage() {
             targetHasChanges =
                 target.storageManager->checkpoint(&clientContext, *target.catalog, *pageAllocator);
         }
+        // A failed checkpoint's storage changes are this one's to commit (see
+        // StorageManager::hasUncommittedCheckpointStorage).
+        targetHasChanges =
+            targetHasChanges || target.storageManager->hasUncommittedCheckpointStorage();
         storageChangesByManager[target.storageManager] = targetHasChanges;
         hasChanges = targetHasChanges || hasChanges;
     }
@@ -562,11 +574,14 @@ void Checkpointer::serializeCatalogAndMetadata(DatabaseHeader& databaseHeader,
     auto* dataFH = mainStorageManager->getDataFH();
     const bool useSnapshot = snapshotTS > 0;
 
+    auto& mainRangesWritten = headerPageRangesWritten[mainStorageManager];
     if (databaseHeader.catalogPageRange.startPageIdx == common::INVALID_PAGE_IDX ||
         catalog->changedSinceLastCheckpoint() || hasStorageVersionUpgrade) {
-        databaseHeader.updateCatalogPageRange(*dataFH->getPageManager(),
-            useSnapshot ? serializeCatalogSnapshot(*catalog, *mainStorageManager) :
-                          serializeCatalog(*catalog, *mainStorageManager));
+        const auto catalogPageRange = useSnapshot ?
+                                          serializeCatalogSnapshot(*catalog, *mainStorageManager) :
+                                          serializeCatalog(*catalog, *mainStorageManager);
+        mainRangesWritten.push_back(catalogPageRange);
+        databaseHeader.updateCatalogPageRange(*dataFH->getPageManager(), catalogPageRange);
     }
     if (databaseHeader.metadataPageRange.startPageIdx == common::INVALID_PAGE_IDX ||
         storageChanges || catalog->changedSinceLastCheckpoint() ||
@@ -575,6 +590,7 @@ void Checkpointer::serializeCatalogAndMetadata(DatabaseHeader& databaseHeader,
         databaseHeader.metadataPageRange =
             useSnapshot ? serializeMetadataSnapshot(*catalog, *mainStorageManager) :
                           serializeMetadata(*catalog, *mainStorageManager);
+        mainRangesWritten.push_back(databaseHeader.metadataPageRange);
     }
 
     for (const auto& target : checkpointTargets) {
@@ -591,12 +607,15 @@ void Checkpointer::serializeCatalogAndMetadata(DatabaseHeader& databaseHeader,
                 0;
         auto* graphDataFH = target.storageManager->getDataFH();
         const auto graphStorageChanges = storageChangesByManager.at(target.storageManager);
+        auto& graphRangesWritten = headerPageRangesWritten[target.storageManager];
         if (graphHeader.catalogPageRange.startPageIdx == common::INVALID_PAGE_IDX ||
             target.catalog->changedSinceLastCheckpoint() || hasStorageVersionUpgrade ||
             graphVersionUpgrade) {
-            graphHeader.updateCatalogPageRange(*graphDataFH->getPageManager(),
+            const auto catalogPageRange =
                 useSnapshot ? serializeCatalogSnapshot(*target.catalog, *target.storageManager) :
-                              serializeCatalog(*target.catalog, *target.storageManager));
+                              serializeCatalog(*target.catalog, *target.storageManager);
+            graphRangesWritten.push_back(catalogPageRange);
+            graphHeader.updateCatalogPageRange(*graphDataFH->getPageManager(), catalogPageRange);
         }
         if (graphHeader.metadataPageRange.startPageIdx == common::INVALID_PAGE_IDX ||
             graphStorageChanges || target.catalog->changedSinceLastCheckpoint() ||
@@ -605,6 +624,7 @@ void Checkpointer::serializeCatalogAndMetadata(DatabaseHeader& databaseHeader,
             graphHeader.metadataPageRange =
                 useSnapshot ? serializeMetadataSnapshot(*target.catalog, *target.storageManager) :
                               serializeMetadata(*target.catalog, *target.storageManager);
+            graphRangesWritten.push_back(graphHeader.metadataPageRange);
         }
         graphHeader.dataFileNumPages = graphDataFH->getNumPages();
         writeDatabaseHeaderToStorage(clientContext, graphHeader, *target.storageManager);
@@ -684,21 +704,22 @@ void Checkpointer::rollback() {
     if (isInMemory) {
         return;
     }
-    // Any pages freed during the checkpoint are no longer freed
+    // The pages the checkpoint freed stay freed, but for those of a header that stays in place
+    // (and those of a CSR group that restored its chunks, see CSRNodeGroup::checkpoint): the
+    // storage that named the others has moved on to new pages or is gone, and nothing undoes
+    // that here.
+    rollbackHeaderPageRanges();
     for (const auto& target : checkpointTargets) {
         target.storageManager->rollbackCheckpoint(*target.catalog, &clientContext);
+        // The tables the storage phase got to are skipped by the retry, whose image must still
+        // name their new storage: it rewrites the metadata, which holds that of the partition
+        // children too. Set whether or not the storage phase began; a rewrite more is harmless.
+        target.storageManager->setUncommittedCheckpointStorage(true);
     }
-    // Discard children's in-progress shadow pages so a later open cannot replay them.
-    if (!isInMemory) {
-        auto bufferManager = MemoryManager::Get(clientContext)->getBufferManager();
-        for (auto* sm : main::DatabaseManager::Get(clientContext)
-                            ->getPartitionStorageRegistry()
-                            ->getAllManagers()) {
-            if (sm->getShadowFile().hasShadowingFH()) {
-                sm->getShadowFile().clear(*bufferManager);
-            }
-        }
-    }
+    // The shadow files stay, the partition children's like the main file's: they hold the in-place
+    // updates of the tables the storage phase got to, which the retry skips and whose shadow pages
+    // it applies. Recovery discards them unless a checkpoint record is durable, and with one this
+    // rollback does not run (TransactionManager::checkpointNoLock).
     // Move frozen records back into the active WAL. Otherwise a retry either leaves the frozen WAL
     // behind (to be replayed again over the retry's checkpoint) or overwrites it with a newer WAL.
     // This never throws: if the rename fails, the frozen WAL stays for recovery to replay.
@@ -708,6 +729,34 @@ void Checkpointer::rollback() {
         }
     }
     releaseCheckpointLocks();
+}
+
+void Checkpointer::rollbackHeaderPageRanges() {
+    // The header phase frees the catalog and metadata ranges a header names before the header
+    // that names their replacements is set (setDatabaseHeader). A header still in place names
+    // them again, and the next checkpoint frees them a second time, possibly after they were
+    // reused: so their frees are taken back, and the ranges written for the header that never
+    // got set, named by nothing, are freed. A header that did get set names the new ranges, and
+    // the old ones stay freed.
+    const auto isSameRange = [](const PageRange& a, const PageRange& b) {
+        return a.startPageIdx == b.startPageIdx && a.numPages == b.numPages;
+    };
+    for (const auto& [storageManager, rangesWritten] : headerPageRangesWritten) {
+        const auto* header = storageManager->getOrInitDatabaseHeader(clientContext);
+        auto& pageManager = *storageManager->getDataFH()->getPageManager();
+        for (const auto& range : {header->catalogPageRange, header->metadataPageRange}) {
+            if (range.startPageIdx != common::INVALID_PAGE_IDX) {
+                pageManager.revokeFreedPageRange(range);
+            }
+        }
+        for (const auto& range : rangesWritten) {
+            if (range.numPages > 0 && !isSameRange(range, header->catalogPageRange) &&
+                !isSameRange(range, header->metadataPageRange)) {
+                pageManager.freePageRange(range);
+            }
+        }
+    }
+    headerPageRangesWritten.clear();
 }
 
 bool Checkpointer::canAutoCheckpoint(const main::ClientContext& clientContext,

@@ -23,8 +23,18 @@ IN ALL NAMESPACES RETURN a, r, b;
 
 The outer selector supplies the base read scope; inline selectors intersect it.
 Selectors contain identifiers, `GLOBAL`, or `ALL NAMESPACES`, not expressions or
-string literals. Keep the source grammar authoritative and regenerate the keyword
-tables, lexer, parser, and transformed grammar together.
+string literals; or, as a whole, one parameter (`iC_NamespaceScope`: `IN $ns`; also the
+`oC_SetItem` move `SET x IN $ns` and the name of `CREATE`/`DROP NAMESPACE $n`). The
+transformer records the parameter's name in `NamespaceSelector::parameter`; statements
+that take identifiers only reject it in the binder. Keep the source grammar authoritative
+and regenerate the keyword tables, lexer, parser, and transformed grammar together.
+
+Without Java on the build machine the generation can run in two containers: the
+`keywordhandler.py` step and the file moves of `generate_grammar.cmake` in any image with
+Python, and only `java -jar antlr4.jar -Dlanguage=Cpp -no-visitor -no-listener Cypher.g4
+-o generated` (ANTLR 4.13.1, the jar and hash pinned in that script) in a JRE image.
+Finish by writing `python3 hash.py ../../src/antlr4/keywords.txt ../../src/antlr4/Cypher.g4`
+to `scripts/antlr4/hash.md5`, so the build does not try to regenerate.
 
 `ASSERT <condition> [AS '<message>']` (`iC_Assert`) is specified in
 [the ASSERT concept](assert.md). It is a reading clause, and the third alternative of

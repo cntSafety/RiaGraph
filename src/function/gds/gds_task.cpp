@@ -70,6 +70,9 @@ void FrontierTask::run() {
                 }
                 nodeID_t nodeID = {offset, boundTableID};
                 for (auto chunk : graph->scanBwd(nodeID, *scanState)) {
+                    if (info.skipSelfLoops) {
+                        chunk.removeNbr(nodeID);
+                    }
                     auto activeNodes = ec->edgeCompute(nodeID, chunk, false);
                     sharedState->frontierPair.addNodesToNextFrontier(activeNodes);
                     numActiveNodes += activeNodes.size();
@@ -107,6 +110,9 @@ void FrontierTask::runSparse() {
         for (auto& offset : sharedState->frontierPair.getActiveNodesOnCurrentFrontier()) {
             auto nodeID = nodeID_t{offset, boundTableID};
             for (auto chunk : graph->scanBwd(nodeID, *scanState)) {
+                if (info.skipSelfLoops) {
+                    chunk.removeNbr(nodeID);
+                }
                 auto activeNodes = ec->edgeCompute(nodeID, chunk, false);
                 sharedState->frontierPair.addNodesToNextFrontier(activeNodes);
                 numActiveNodes += activeNodes.size();

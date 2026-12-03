@@ -239,14 +239,28 @@ struct BitwiseOr {
     }
 };
 
+// A shift count outside 0..63 is undefined behaviour in C++; x86 masks it to its low 6 bits, so
+// 256 >> 64 answered 256. Such a count shifts every bit out: the result is 0 for both directions,
+// any left operand and negative counts too.
+static constexpr int64_t MAX_BIT_SHIFT_COUNT = 63;
+
 struct BitShiftLeft {
     static inline void operation(int64_t& left, int64_t& right, int64_t& result) {
-        result = left << right;
+        if (right < 0 || right > MAX_BIT_SHIFT_COUNT) {
+            result = 0;
+            return;
+        }
+        // Shift the bit pattern: bits shifted past the sign are dropped, as for any int64.
+        result = static_cast<int64_t>(static_cast<uint64_t>(left) << right);
     }
 };
 
 struct BitShiftRight {
     static inline void operation(int64_t& left, int64_t& right, int64_t& result) {
+        if (right < 0 || right > MAX_BIT_SHIFT_COUNT) {
+            result = 0;
+            return;
+        }
         result = left >> right;
     }
 };

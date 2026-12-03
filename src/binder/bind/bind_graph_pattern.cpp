@@ -4,6 +4,7 @@
 
 #include "binder/binder.h"
 #include "binder/expression/expression_util.h"
+#include "binder/expression/parameter_expression.h"
 #include "binder/expression/path_expression.h"
 #include "binder/expression/property_expression.h"
 #include "binder/expression_visitor.h"
@@ -26,6 +27,7 @@
 #include "function/schema/vector_node_rel_functions.h"
 #include "main/client_context.h"
 #include "main/database_manager.h"
+#include "parser/expression/parsed_parameter_expression.h"
 #include "transaction/transaction.h"
 #include <format>
 
@@ -61,6 +63,12 @@ static bool isRiaGDatabase(main::DatabaseManager* dbManager, const std::string& 
 // We do not store key-value pairs in query graph primarily because we will merge key-value
 // std::pairs with other predicates specified in WHERE clause.
 NamespaceSet Binder::bindNamespaceSelector(const NamespaceSelector& selector) const {
+    if (selector.isParameter()) {
+        // Reads, writes, moves and CREATE/DROP NAMESPACE take a parameter (their callers handle
+        // it); table policies and COPY name their namespaces in the text.
+        throw BinderException("A namespace parameter is not supported in this statement; name "
+                              "the namespaces instead.");
+    }
     if (selector.all) {
         return NamespaceSet{};
     }
@@ -81,21 +89,116 @@ NamespaceSet Binder::bindNamespaceSelector(const NamespaceSelector& selector) co
     return NamespaceSet::finite(std::move(ids));
 }
 
+// A selector parameter (`IN $ns`) is bound as any parameter is, so the prepared statement knows
+// it. While a statement is prepared without values it has no value; that plan never runs, since
+// the first execution binds again with the values (PreparedStatement::canReuseCachedPlanWith).
+std::shared_ptr<Expression> Binder::bindNamespaceParameter(const std::string& parameter) {
+    return expressionBinder.bindExpression(ParsedParameterExpression(parameter, "$" + parameter));
+}
+
+// A read selector parameter is resolved when the plan runs, as a `namespace(x) = $p` predicate is
+// (#198), so one plan serves every value and the scan is pruned as for written names. Execution
+// validates every selector parameter before the plan runs (ClientContext::executeNoLock), so an
+// unknown name is an error whatever the data, as it is for a written selector at bind time.
+std::shared_ptr<const function::NamespaceScopeSource> Binder::bindNamespaceReadSource(
+    const NamespaceSelector& selector) {
+    auto parameter = bindNamespaceParameter(selector.parameter);
+    auto source = function::NamespaceScopeSource::selector(std::move(parameter), selector.parameter,
+        Catalog::Get(*clientContext),
+        expressionBinder.getKnownParameters().contains(selector.parameter));
+    namespaceSelectorSources.push_back(source);
+    return source;
+}
+
+// A parameter read at binding that has no value yet. Preparing without values binds again at the
+// first execution, but Connection::query runs the plan with the parameter unset: registering it
+// as an unbound source makes execution refuse it, instead of writing to a placeholder target.
+static std::shared_ptr<const function::NamespaceScopeSource> unboundNamespaceParameter(
+    std::shared_ptr<Expression> parameter, const std::string& name, main::ClientContext* context) {
+    return function::NamespaceScopeSource::selector(std::move(parameter), name,
+        Catalog::Get(*context), false);
+}
+
+// The one namespace a write selector or move parameter names. The binder checks a write target
+// against table policies and index kinds, so the value is read here and baked into the plan:
+// every execution binds again with its value. nullopt while the parameter has no value.
+std::optional<namespace_id_t> Binder::bindNamespaceWriteParameter(
+    const NamespaceSelector& selector) {
+    auto parameter = bindNamespaceParameter(selector.parameter);
+    if (!expressionBinder.getKnownParameters().contains(selector.parameter)) {
+        namespaceSelectorSources.push_back(
+            unboundNamespaceParameter(std::move(parameter), selector.parameter, clientContext));
+        return std::nullopt;
+    }
+    const auto& bound = parameter->constCast<ParameterExpression>();
+    bound.markBakedIntoPlan();
+    return function::resolveNamespaceSelector(bound.getValue(), Catalog::Get(*clientContext),
+        transaction::Transaction::Get(*clientContext), parameter->toString(), false)
+        .getSingleton();
+}
+
+// CREATE/DROP NAMESPACE $n: the name, read here and baked as a write target is.
+std::string Binder::bindNamespaceNameParameter(const std::string& parameter) {
+    auto expression = bindNamespaceParameter(parameter);
+    if (!expressionBinder.getKnownParameters().contains(parameter)) {
+        namespaceSelectorSources.push_back(
+            unboundNamespaceParameter(std::move(expression), parameter, clientContext));
+        return "";
+    }
+    const auto& bound = expression->constCast<ParameterExpression>();
+    bound.markBakedIntoPlan();
+    const auto value = bound.getValue();
+    if (value.isNull()) {
+        throw BinderException(
+            std::format("Namespace parameter {} must not be NULL.", expression->toString()));
+    }
+    if (value.getDataType().getLogicalTypeID() != LogicalTypeID::STRING) {
+        throw BinderException(std::format("Namespace parameter {} must be a STRING, not {}.",
+            expression->toString(), value.getDataType().toString()));
+    }
+    auto name = value.getValue<std::string>();
+    // As in a selector parameter, the exact text GLOBAL stands for the keyword (section 4.1).
+    if (name == "GLOBAL") {
+        throw BinderException(
+            "GLOBAL is the implicit namespace and cannot be used as a named namespace.");
+    }
+    if (name.empty()) {
+        throw BinderException(std::format("Namespace parameter {} holds an empty namespace name.",
+            expression->toString()));
+    }
+    return name;
+}
+
 std::shared_ptr<Expression> Binder::bindNamespaceReadPredicate(const NodePattern& pattern,
     NodeOrRelExpression& entity) {
     entity.namespaceMutable |= namespaceMayMutate;
-    if (namespaceReadBase.isUnrestricted() && !pattern.getNamespaceSelector()) {
+    const auto& selector = pattern.getNamespaceSelector();
+    if (namespaceReadBase.isUnrestricted() && !namespaceReadBaseSource && !selector) {
         return nullptr;
     }
+    // E(x) = B intersect I(x). Written names intersect here; each parameter adds a conjunct that
+    // execution resolves.
     auto selected = namespaceReadBase;
-    if (pattern.getNamespaceSelector()) {
-        selected = selected.intersect(bindNamespaceSelector(*pattern.getNamespaceSelector()));
+    std::vector<std::shared_ptr<const function::NamespaceScopeSource>> sources;
+    if (namespaceReadBaseSource) {
+        sources.push_back(namespaceReadBaseSource);
     }
-    if (selected.isUnrestricted()) {
-        return nullptr;
+    if (selector && selector->isParameter()) {
+        sources.push_back(bindNamespaceReadSource(*selector));
+    } else if (selector) {
+        selected = selected.intersect(bindNamespaceSelector(*selector));
     }
-    return function::createNamespacePredicate(entity, std::move(selected), clientContext,
-        getUniqueExpressionName("namespace_match"));
+    std::shared_ptr<Expression> result;
+    if (!selected.isUnrestricted()) {
+        result = function::createNamespacePredicate(entity, std::move(selected), clientContext,
+            getUniqueExpressionName("namespace_match"));
+    }
+    for (auto& source : sources) {
+        result = expressionBinder.combineBooleanExpressions(ExpressionType::AND, result,
+            function::createNamespacePredicate(entity, std::move(source), clientContext,
+                getUniqueExpressionName("namespace_match")));
+    }
+    return result;
 }
 
 void Binder::prepareNamespaceWrites(const std::optional<NamespaceSelector>& selector,
@@ -105,7 +208,12 @@ void Binder::prepareNamespaceWrites(const std::optional<NamespaceSelector>& sele
     namespaceWriteAssertions.clear();
     namespaceMergeBinding = merge;
     namespaceReadBase = clientContext->getNamespaceSelection();
-    if (selector) {
+    namespaceReadBaseSource = nullptr;
+    namespaceWriteDeferred = false;
+    if (selector && selector->isParameter()) {
+        namespaceWriteDefault = bindNamespaceWriteParameter(*selector);
+        namespaceWriteDeferred = !namespaceWriteDefault;
+    } else if (selector) {
         if (selector->all || selector->names.size() + selector->global != 1) {
             throw BinderException("A write namespace selector must name exactly one namespace.");
         }
@@ -129,12 +237,26 @@ void Binder::bindNamespaceWriteTarget(const NodePattern& pattern, NodeOrRelExpre
         return;
     }
     std::optional<namespace_id_t> explicitTarget;
+    bool deferred = namespaceWriteDeferred;
     if (pattern.getNamespaceSelector()) {
         const auto& selector = *pattern.getNamespaceSelector();
-        if (selector.all || selector.names.size() + selector.global != 1) {
-            throw BinderException("A write pattern must name exactly one namespace.");
+        if (selector.isParameter()) {
+            explicitTarget = bindNamespaceWriteParameter(selector);
+            deferred = !explicitTarget;
+        } else {
+            if (selector.all || selector.names.size() + selector.global != 1) {
+                throw BinderException("A write pattern must name exactly one namespace.");
+            }
+            explicitTarget = bindNamespaceSelector(selector).getSingleton();
+            deferred = false;
         }
-        explicitTarget = bindNamespaceSelector(selector).getSingleton();
+    }
+    if (deferred) {
+        // A target parameter without a value yet: this plan never runs (see
+        // bindNamespaceParameter), and the binding with the value checks the target.
+        namespaceMayMutate = true;
+        entity.namespaceMutable = true;
+        return;
     }
     if (!pattern.getVariableName().empty() &&
         namespaceExistingPatterns.contains(pattern.getVariableName())) {
@@ -244,6 +366,7 @@ QueryGraph Binder::bindPatternElement(const PatternElement& patternElement,
     }
     if (!namespaceWrite) {
         leftNode->namespaceDeleteScope = namespaceReadBase;
+        leftNode->namespaceDeleteSource = namespaceReadBaseSource;
         if (auto predicate =
                 bindNamespaceReadPredicate(*patternElement.getFirstNodePattern(), *leftNode)) {
             namespacePredicates.push_back(std::move(predicate));
@@ -263,7 +386,9 @@ QueryGraph Binder::bindPatternElement(const PatternElement& patternElement,
         }
         if (!namespaceWrite) {
             rightNode->namespaceDeleteScope = namespaceReadBase;
+            rightNode->namespaceDeleteSource = namespaceReadBaseSource;
             rel->namespaceDeleteScope = namespaceReadBase;
+            rel->namespaceDeleteSource = namespaceReadBaseSource;
             if (auto predicate = bindNamespaceReadPredicate(*patternElementChain->getNodePattern(),
                     *rightNode)) {
                 namespacePredicates.push_back(std::move(predicate));
@@ -301,21 +426,34 @@ static LogicalType getRecursiveRelLogicalType(const LogicalType& nodeType,
     return LogicalType::RECURSIVE_REL(std::move(recursiveRelFields));
 }
 
+// The nodes of a path share one struct type, and so do its rels. A property two of them have in
+// different types -- A.id INT64 from the intermediate nodes of R*, V.id STRING merged into the
+// endpoints of () -- is typed by combining the types, as the property of a multi-label node is.
+// Taking the first type seen made PathExpressionEvaluator copy the other one's values raw into a
+// vector of the first one's type (#245).
 static void extraFieldFromStructType(const LogicalType& structType,
-    std::unordered_set<std::string>& set, std::vector<StructField>& structFields) {
+    std::unordered_map<std::string, idx_t>& fieldIdxByName,
+    std::vector<StructField>& structFields) {
     for (auto& field : StructType::getFields(structType)) {
-        if (!set.contains(field.getName())) {
-            set.insert(field.getName());
+        auto it = fieldIdxByName.find(field.getName());
+        if (it == fieldIdxByName.end()) {
+            fieldIdxByName.emplace(field.getName(), structFields.size());
             structFields.emplace_back(field.getName(), field.getType().copy());
+            continue;
+        }
+        auto& existing = structFields[it->second];
+        if (existing.getType() != field.getType()) {
+            existing = StructField(field.getName(),
+                LogicalTypeUtils::combineTypes(existing.getType(), field.getType()));
         }
     }
 }
 
 std::shared_ptr<Expression> Binder::createPath(const std::string& pathName,
     const expression_vector& children) {
-    std::unordered_set<std::string> nodeFieldNameSet;
+    std::unordered_map<std::string, idx_t> nodeFieldNameSet;
     std::vector<StructField> nodeFields;
-    std::unordered_set<std::string> relFieldNameSet;
+    std::unordered_map<std::string, idx_t> relFieldNameSet;
     std::vector<StructField> relFields;
     for (auto& child : children) {
         if (ExpressionUtil::isNodePattern(*child)) {
@@ -739,6 +877,12 @@ std::shared_ptr<RelExpression> Binder::createRecursiveQueryRel(const parser::Rel
         nodePredicate = function::createNamespacePredicate(*node, namespaceReadBase, clientContext,
             getUniqueExpressionName("namespace_recursive_node"));
     }
+    if (namespaceReadBaseSource) {
+        nodePredicate =
+            expressionBinder.combineBooleanExpressions(ExpressionType::AND, nodePredicate,
+                function::createNamespacePredicate(*node, namespaceReadBaseSource, clientContext,
+                    getUniqueExpressionName("namespace_recursive_node")));
+    }
     if (recursivePatternInfo->whereExpression != nullptr) {
         expressionBinder.config.disableLabelFunctionLiteralRewrite = true;
         auto wherePredicate = bindWhereExpression(*recursivePatternInfo->whereExpression);
@@ -757,6 +901,12 @@ std::shared_ptr<RelExpression> Binder::createRecursiveQueryRel(const parser::Rel
                 nodePredicate = expressionBinder.combineBooleanExpressions(ExpressionType::AND,
                     nodePredicate, predicate);
             } else if (dependOnRel) {
+                // The relationship predicate selects edges, so namespace(e) = $p can take the
+                // numeric form an inline selector binds to here. A node predicate is planned as
+                // a filter over a node scan, which the optimizer rewrites and prunes.
+                if (auto match = function::rewriteNamespaceComparison(predicate)) {
+                    predicate = std::move(match);
+                }
                 relPredicate = expressionBinder.combineBooleanExpressions(ExpressionType::AND,
                     relPredicate, predicate);
             } else {

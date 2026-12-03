@@ -113,7 +113,8 @@ function_set AddFunction::getFunctionSet() {
     // string + string -> string
     result.push_back(std::make_unique<ScalarFunction>(name,
         std::vector<LogicalTypeID>{LogicalTypeID::STRING, LogicalTypeID::STRING},
-        LogicalTypeID::STRING, ConcatFunction::execFunc));
+        LogicalTypeID::STRING,
+        ScalarFunction::BinaryStringExecFunction<string_t, string_t, string_t, StringConcat>));
     // interval + interval → interval
     result.push_back(getBinaryFunction<Add, interval_t, interval_t>(name, LogicalTypeID::INTERVAL,
         LogicalTypeID::INTERVAL));

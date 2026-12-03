@@ -37,8 +37,12 @@ ZoneMapCheckResult checkZoneMapSwitch(const MergedColumnChunkStats& mergedStats,
             }
         } break;
         case ExpressionType::NOT_EQUALS: {
-            if (Equals::operation<T>(constant, min) && Equals::operation<T>(constant, max)) {
-                return ZoneMapCheckResult::SKIP_SCAN;
+            // NaN <> c holds, but the bounds leave NaN out (StorageValue::lowersMin), so
+            // min = max = c does not mean every floating-point value equals c.
+            if constexpr (!std::is_floating_point_v<T>) {
+                if (Equals::operation<T>(constant, min) && Equals::operation<T>(constant, max)) {
+                    return ZoneMapCheckResult::SKIP_SCAN;
+                }
             }
         } break;
         case ExpressionType::GREATER_THAN: {

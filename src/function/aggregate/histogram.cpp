@@ -65,7 +65,7 @@ struct HistogramState : public AggregateStateWithNull {
     explicit HistogramState(int32_t numBins = 10, double binWidth = 0.0)
         : numBins{numBins}, binWidth{binWidth} {}
 
-    uint32_t getStateSize() const override { return sizeof(*this); }
+    uint32_t getStateSize() const override { return getSizeOf(*this); }
 
     void writeToVector(common::ValueVector* outputVector, uint64_t pos) override;
 

@@ -149,3 +149,84 @@
 20
 35
 78
+
+# A macro parameter inside a lambda or quantifier body, or in a pattern or predicate of a
+# subquery, is replaced by the argument (cntSafety/RiaGraph#297).
+-CASE MacroParameterInLambdaAndSubquery
+-STATEMENT CREATE MACRO ml(a) AS list_transform([1, 2], x -> x + a)
+---- ok
+-STATEMENT CREATE MACRO mq(a) AS any(x IN [1, 2] WHERE x = a)
+---- ok
+-STATEMENT CREATE MACRO mb(a) AS list_transform([1, 2], x -> a)
+---- ok
+-STATEMENT CREATE MACRO mn(l, a) AS list_transform(list_filter(l, x -> x > a), y -> y * a)
+---- ok
+-STATEMENT CREATE MACRO mnest(a) AS list_transform([[1, 2], [3]], x -> list_transform(x, y -> y + a))
+---- ok
+-STATEMENT CREATE MACRO mred(a) AS list_reduce([1, 2, 3], (x, y) -> x + y + a)
+---- ok
+-STATEMENT CREATE MACRO mdef(a, b := 3) AS list_transform(a, x -> x * b)
+---- ok
+-STATEMENT CREATE MACRO mcase(a) AS CASE WHEN any(x IN [1, 2] WHERE x = a) THEN 'in' ELSE 'out' END
+---- ok
+-STATEMENT RETURN ml(10), mq(2), mq(5), mb(7), mn([1, 2, 3, 4], 2), mnest(100), mred(10), mdef([1, 2]), mdef([1, 2], 5), mcase(1), mcase(3)
+---- 1
+[11,12]|True|False|[7,7]|[6,8]|[[101,102],[103]]|26|[3,6]|[5,10]|in|out
+-LOG MacroParameterInLambdaPerRow
+-STATEMENT UNWIND [1, 2] AS i RETURN i, ml(i), mq(i + 1)
+---- 2
+1|[2,3]|True
+2|[3,4]|False
+-LOG LambdaVariableHidesMacroParameter
+-STATEMENT CREATE MACRO mx(x) AS list_transform([1, 2], x -> x * 2)
+---- ok
+-STATEMENT CREATE MACRO mxo(x) AS list_transform([1, 2], y -> y + x) + list_transform([x], x -> x * 2)
+---- ok
+-STATEMENT RETURN mx(5), mxo(5)
+---- 1
+[2,4]|[6,7,10]
+-LOG MacroParameterInSubquery
+-STATEMENT CREATE MACRO mpat(a) AS EXISTS { MATCH (q:person {ID: a}) }
+---- ok
+-STATEMENT CREATE MACRO mwhere(a) AS EXISTS { MATCH (q:person) WHERE a }
+---- ok
+-STATEMENT CREATE MACRO mrec(a, b) AS COUNT { MATCH (q:person {ID: a})-[e:knows*1..2 (r, o | WHERE b)]->(t:person) }
+---- ok
+-STATEMENT RETURN mpat(0), mpat(1), mwhere(true), mwhere(false), mrec(0, true), mrec(0, false)
+---- 1
+True|False|True|False|12|0
+-LOG SubqueryVariableHidesMacroParameter
+-STATEMENT CREATE MACRO mshadow(q) AS COUNT { MATCH (q:person) WHERE q.ID < 3 }
+---- ok
+-STATEMENT RETURN mshadow(7)
+---- 1
+2
+-STATEMENT CHECKPOINT
+---- ok
+-RELOADDB
+-STATEMENT RETURN ml(10), mq(2), mx(5), mpat(0), mshadow(7)
+---- 1
+[11,12]|True|[2,4]|True|2
+
+# A lambda variable may have the name of a variable in scope (cntSafety/RiaGraph#333), so an
+# argument that names a caller's variable must not be captured by a lambda variable of the same
+# name in the macro body: the argument is still the caller's variable.
+-CASE MacroArgumentIsNotCapturedByLambdaVariable
+-STATEMENT CREATE MACRO mcap(y) AS list_transform([1, 2], x -> x + y)
+---- ok
+-STATEMENT CREATE MACRO mcapq(y) AS any(x IN [1, 2] WHERE x = y)
+---- ok
+-STATEMENT CREATE MACRO mcapn(y) AS list_transform([[1], [2]], x -> list_transform(x, x -> x + y))
+---- ok
+-STATEMENT WITH 10 AS x RETURN mcap(x), mcap(x + 1), mcapq(x), mcapn(x), x
+---- 1
+[11,12]|[12,13]|False|[[11],[12]]|10
+-STATEMENT WITH 2 AS x RETURN mcapq(x)
+---- 1
+True
+-STATEMENT WITH 10 AS x, 20 AS x_1 RETURN mcap(x + x_1)
+---- 1
+[31,32]
+-STATEMENT MATCH (x:person) WHERE x.ID = 0 RETURN mcap(x.age)
+---- 1
+[36,37]

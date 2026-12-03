@@ -16,6 +16,11 @@ namespace processor {
 
 struct ScanRelTableInfo : ScanTableInfo {
     common::RelDataDirection direction;
+    // Drop the rows whose neighbour is the bound node itself. Set on the BWD half of an
+    // undirected extend over a rel table whose FWD half is scanned too: a self-loop is one
+    // relationship and must match an undirected pattern once (openCypher), but it is stored
+    // in both adjacency directions, so the FWD half already produced it (#188).
+    bool skipSelfLoops = false;
 
     ScanRelTableInfo(storage::Table* table,
         std::vector<storage::ColumnPredicateSet> columnPredicates,
@@ -28,7 +33,7 @@ struct ScanRelTableInfo : ScanTableInfo {
 
 private:
     ScanRelTableInfo(const ScanRelTableInfo& other)
-        : ScanTableInfo{other}, direction{other.direction} {}
+        : ScanTableInfo{other}, direction{other.direction}, skipSelfLoops{other.skipSelfLoops} {}
 };
 
 struct ScanRelTablePrintInfo final : OPPrintInfo {

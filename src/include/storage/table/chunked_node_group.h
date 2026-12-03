@@ -274,6 +274,8 @@ protected:
     std::atomic<common::row_idx_t> numRows;
     std::vector<std::unique_ptr<ColumnChunk>> chunks;
     std::shared_ptr<VersionInfo> versionInfo;
+    // Makes the write-write conflict check of update() and delete_() atomic with the write.
+    std::mutex writeConflictMtx;
 };
 
 } // namespace storage

@@ -55,6 +55,7 @@ std::unique_ptr<BoundStatement> Binder::bind(const Statement& statement) {
         }
     }
     namespaceReadBase = clientContext->getNamespaceSelection();
+    namespaceReadBaseSource = nullptr;
     std::unique_ptr<BoundStatement> boundStatement;
     switch (statement.getStatementType()) {
     case StatementType::CREATE_TABLE: {
@@ -133,8 +134,17 @@ std::unique_ptr<BoundStatement> Binder::bind(const Statement& statement) {
             throw BinderException(
                 "Named namespaces require a native graph with user-defined tables.");
         }
-        boundStatement =
-            std::make_unique<BoundNamespaceStatement>(statement.constCast<NamespaceStatement>());
+        // Only the keyword GLOBAL denotes the implicit namespace, which cannot be created,
+        // dropped or renamed, nor be a rename's target. A quoted `GLOBAL` is an ordinary name.
+        if (parsed.nameIsGlobal || parsed.newNameIsGlobal) {
+            throw BinderException(
+                "GLOBAL is the implicit namespace and cannot be used as a named namespace.");
+        }
+        auto bound = std::make_unique<BoundNamespaceStatement>(parsed);
+        if (!parsed.nameParameter.empty()) {
+            bound->name = bindNamespaceNameParameter(parsed.nameParameter);
+        }
+        boundStatement = std::move(bound);
     } break;
     case StatementType::EXTENSION_CLAUSE: {
         boundStatement = bindExtensionClause(statement);

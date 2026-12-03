@@ -40,6 +40,13 @@ struct ConcatFunction : public VectorStringFunction {
     static function_set getFunctionSet();
 };
 
+// The string + operator. Unlike concat(), which skips NULL arguments, an operator is NULL when an
+// operand is NULL (openCypher), so it runs through the binary executor and its null handling.
+struct StringConcat {
+    static void operation(common::string_t& left, common::string_t& right, common::string_t& result,
+        common::ValueVector& resultValueVector);
+};
+
 struct ContainsFunction : public VectorStringFunction {
     static constexpr const char* name = "CONTAINS";
 

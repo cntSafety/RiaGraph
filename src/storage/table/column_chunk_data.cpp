@@ -80,12 +80,22 @@ void PageReclaimDeferral::discard() {
     committed = false;
 }
 
+void PageReclaimDeferral::commit(std::shared_ptr<PageReclaimDeferral> next) {
+    DASSERT(!committed);
+    committed = true;
+    successor = std::move(next);
+    // A crash before the last scan drops this pin must find these pages free.
+    for (auto& freePage : frees) {
+        freePage.pageAllocator->holdFreedPageRange(freePage.range);
+    }
+}
+
 PageReclaimDeferral::~PageReclaimDeferral() {
     if (!committed) {
         return;
     }
     for (auto& freePage : frees) {
-        freePage.pageAllocator->freePageRange(freePage.range);
+        freePage.pageAllocator->releaseHeldPageRange(freePage.range);
     }
 }
 

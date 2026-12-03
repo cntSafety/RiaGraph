@@ -58,8 +58,7 @@ NodePattern Transformer::transformNodePattern(CypherParser::OC_NodePatternContex
     }
     auto pattern = NodePattern(std::move(variable), std::move(nodeLabels), std::move(properties));
     if (ctx.iC_NamespaceScope()) {
-        pattern.setNamespaceSelector(
-            transformNamespaceList(*ctx.iC_NamespaceScope()->iC_NamespaceList()));
+        pattern.setNamespaceSelector(transformNamespaceScope(*ctx.iC_NamespaceScope()));
     }
     return pattern;
 }
@@ -176,8 +175,7 @@ RelPattern Transformer::transformRelationshipPattern(
     auto pattern = RelPattern(variable, relTypes, relType, arrowDirection, std::move(properties),
         std::move(recursiveInfo));
     if (relDetail && relDetail->iC_NamespaceScope()) {
-        pattern.setNamespaceSelector(
-            transformNamespaceList(*relDetail->iC_NamespaceScope()->iC_NamespaceList()));
+        pattern.setNamespaceSelector(transformNamespaceScope(*relDetail->iC_NamespaceScope()));
     }
     return pattern;
 }

@@ -32,7 +32,7 @@ A successful configure or a header-only test is not an engine build.
 | Area | Required cases |
 | --- | --- |
 | Compatibility | Existing global-only queries, legacy files, unchanged IDs, result shapes, and schema exports. |
-| Catalog | Namespace create/drop/existence modifiers; identifiers/quoting; global reservation; stable drop/recreate identity; rename keeping identity, members, policies and local keys; finite/all/future table policies; restrictive removal. |
+| Catalog | Namespace create/drop/existence modifiers; identifiers/quoting (spaces, dots, quotes, backticks, non-ASCII, keywords); case-sensitive names (two names differing only in case, each with its own LOCAL key domain, through every selector form, moves both ways, drop, rename to another casing; a wrong-case name is an error for a selector and matches nothing in a `namespace()` comparison); the keyword `GLOBAL` versus a quoted `` `GLOBAL` ``; stable drop/recreate identity; rename keeping identity, members, policies and local keys; finite/all/future table policies; restrictive removal. |
 | Selection | Unrestricted default, global-only, finite lists, reset, outer override, inline intersection, unknown names, empty intersections, graph/database switches. |
 | Patterns | Labels/types/properties, anonymous patterns, repeated variables, optional null behavior, nested queries, UNION, WHERE and parameter changes. |
 | Relationships | Cross-namespace endpoints; third-namespace edge; forward/backward and direct scans; anonymous endpoints. |

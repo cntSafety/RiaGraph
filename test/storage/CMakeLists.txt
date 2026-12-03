@@ -22,6 +22,7 @@ add_riag_test(extensionless_db_path_test extensionless_db_path_test.cpp)
 add_riag_test(unicode_db_path_test unicode_db_path_test.cpp)
 add_riag_test(stale_string_hash_index_test stale_string_hash_index_test.cpp)
 add_riag_test(art_index_storage_info_test art_index_storage_info_test.cpp)
+add_riag_test(art_index_secondary_test art_index_secondary_test.cpp)
 add_riag_test(drop_table_reclaim_test drop_table_reclaim_test.cpp)
 
 target_include_directories(compression_test PRIVATE ${PROJECT_SOURCE_DIR}/third_party/alp/include)

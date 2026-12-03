@@ -33,8 +33,7 @@ std::unique_ptr<ReadingClause> Transformer::transformMatch(CypherParser::OC_Matc
     auto matchClause =
         std::make_unique<MatchClause>(transformPattern(*ctx.oC_Pattern()), matchClauseType);
     if (ctx.iC_NamespaceScope()) {
-        matchClause->setNamespaceSelector(
-            transformNamespaceList(*ctx.iC_NamespaceScope()->iC_NamespaceList()));
+        matchClause->setNamespaceSelector(transformNamespaceScope(*ctx.iC_NamespaceScope()));
     }
     if (ctx.oC_Where()) {
         matchClause->setWherePredicate(transformWhere(*ctx.oC_Where()));

@@ -14,6 +14,7 @@ add_riag_test(types_test
         namespace_parser_test.cpp
         namespace_execution_test.cpp
         string_test.cpp
+        struct_type_test.cpp
         time_test.cpp
         timestamp_test.cpp
         vfs_test.cpp
@@ -23,3 +24,8 @@ add_riag_test(types_test
         antlr_interval_set_test.cpp
         parser_input_test.cpp
 )
+
+# The vendored glob is header-only and calls RE2 directly; the test links both itself rather
+# than relying on what the shared library exports.
+add_riag_test(glob_test glob_test.cpp)
+target_link_libraries(glob_test PRIVATE Glob re2)

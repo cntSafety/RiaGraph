@@ -1,0 +1,265 @@
+-DATASET CSV empty
+
+--
+
+# A NaN must never become a zone-map bound: no comparison holds against NaN, so a NaN bound
+# was never widened by later writes, and `=` skipped every chunk whose bounds were NaN
+# (cntSafety/RiaGraph#238). `=`, `<`, `<=`, `>`, `>=` never match NaN, so bounds leave
+# it out; `<>` does match it, so it never skips a floating-point chunk on its bounds.
+-CASE ZoneMapNaNFirstThenValueAcrossStatements
+-STATEMENT CREATE NODE TABLE E(id INT64, d DOUBLE, f FLOAT, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE R(FROM E TO E, d DOUBLE, f FLOAT);
+---- ok
+-STATEMENT CREATE (:E {id: 0, d: CAST('nan' AS DOUBLE), f: CAST('nan' AS FLOAT)});
+---- ok
+-STATEMENT MATCH (a:E {id: 0}) CREATE (a)-[:R {d: CAST('nan' AS DOUBLE), f: CAST('nan' AS FLOAT)}]->(a);
+---- ok
+-STATEMENT CREATE (:E {id: 1, d: 5.0, f: 5.0});
+---- ok
+-STATEMENT MATCH (a:E {id: 1}) CREATE (a)-[:R {d: 5.0, f: 5.0}]->(a);
+---- ok
+-STATEMENT CREATE (:E {id: 2, d: 6.0, f: 6.0});
+---- ok
+-STATEMENT MATCH (n:E) WHERE n.d = 5.0 RETURN n.id;
+---- 1
+1
+-STATEMENT MATCH (n:E) WHERE n.f = 5.0 RETURN n.id;
+---- 1
+1
+-STATEMENT MATCH (n:E {d: 5.0}) RETURN n.id;
+---- 1
+1
+-STATEMENT MATCH (n:E {f: 6.0}) RETURN n.id;
+---- 1
+2
+-STATEMENT MATCH ()-[r:R]->() WHERE r.d = 5.0 RETURN count(*);
+---- 1
+1
+-STATEMENT MATCH ()-[r:R {f: 5.0}]->() RETURN count(*);
+---- 1
+1
+-STATEMENT MATCH (n:E) WHERE n.d >= 5.0 AND n.d <= 5.0 RETURN n.id;
+---- 1
+1
+-STATEMENT MATCH (n:E) WHERE n.d < 5.5 RETURN n.id;
+---- 1
+1
+-STATEMENT MATCH (n:E) WHERE n.f > 5.5 RETURN n.id;
+---- 1
+2
+-STATEMENT MATCH (n:E) WHERE n.d <> 5.0 RETURN n.id;
+---- 2
+0
+2
+-STATEMENT MATCH (n:E) WHERE n.d = CAST('nan' AS DOUBLE) RETURN n.id;
+---- 0
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (n:E) WHERE n.d = 5.0 RETURN n.id;
+---- 1
+1
+-STATEMENT MATCH (n:E {f: 5.0}) RETURN n.id;
+---- 1
+1
+-STATEMENT MATCH ()-[r:R]->() WHERE r.f = 5.0 RETURN count(*);
+---- 1
+1
+-STATEMENT MATCH (n:E) WHERE n.d <> 5.0 RETURN n.id;
+---- 2
+0
+2
+# Written after the checkpoint, into the checkpointed chunk.
+-STATEMENT CREATE (:E {id: 3, d: 7.0, f: 7.0});
+---- ok
+-STATEMENT MATCH (n:E) WHERE n.d = 7.0 RETURN n.id;
+---- 1
+3
+-STATEMENT MATCH (n:E {f: 7.0}) RETURN n.id;
+---- 1
+3
+
+-CASE ZoneMapNaNFirstThenValueOnDisk
+-STATEMENT CREATE NODE TABLE E(id INT64, d DOUBLE, f FLOAT, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE R(FROM E TO E, d DOUBLE, f FLOAT);
+---- ok
+-STATEMENT CREATE (:E {id: 0, d: CAST('nan' AS DOUBLE), f: CAST('nan' AS FLOAT)});
+---- ok
+-STATEMENT MATCH (a:E {id: 0}) CREATE (a)-[:R {d: CAST('nan' AS DOUBLE), f: CAST('nan' AS FLOAT)}]->(a);
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT CREATE (:E {id: 1, d: 5.0, f: 5.0});
+---- ok
+-STATEMENT MATCH (a:E {id: 1}) CREATE (a)-[:R {d: 5.0, f: 5.0}]->(a);
+---- ok
+-STATEMENT MATCH (n:E) WHERE n.d = 5.0 RETURN n.id;
+---- 1
+1
+-STATEMENT MATCH (n:E {f: 5.0}) RETURN n.id;
+---- 1
+1
+-STATEMENT MATCH ()-[r:R]->() WHERE r.d = 5.0 RETURN count(*);
+---- 1
+1
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (n:E) WHERE n.d = 5.0 RETURN n.id;
+---- 1
+1
+-STATEMENT MATCH ()-[r:R {f: 5.0}]->() RETURN count(*);
+---- 1
+1
+# Overwriting the NaN in place.
+-STATEMENT MATCH (n:E {id: 0}) SET n.d = 9.0, n.f = 9.0;
+---- ok
+-STATEMENT MATCH (n:E) WHERE n.d = 9.0 RETURN n.id;
+---- 1
+0
+-STATEMENT MATCH (n:E {f: 9.0}) RETURN n.id;
+---- 1
+0
+
+-CASE ZoneMapNaNInOneStatement
+-STATEMENT CREATE NODE TABLE E(id INT64, d DOUBLE, f FLOAT, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE (:E {id: 0, d: CAST('nan' AS DOUBLE), f: CAST('nan' AS FLOAT)}), (:E {id: 1, d: 5.0, f: 5.0});
+---- ok
+-STATEMENT MATCH (n:E) WHERE n.d = 5.0 RETURN n.id;
+---- 1
+1
+-STATEMENT MATCH (n:E) WHERE n.d <> 5.0 RETURN n.id;
+---- 1
+0
+-STATEMENT MATCH (n:E) WHERE n.f <> 5.0 RETURN n.id;
+---- 1
+0
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (n:E) WHERE n.d <> 5.0 RETURN n.id;
+---- 1
+0
+-STATEMENT MATCH (n:E {f: 5.0}) RETURN n.id;
+---- 1
+1
+
+-CASE ZoneMapNaNLast
+-STATEMENT CREATE NODE TABLE E(id INT64, d DOUBLE, f FLOAT, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE (:E {id: 1, d: 5.0, f: 5.0});
+---- ok
+-STATEMENT CREATE (:E {id: 0, d: CAST('nan' AS DOUBLE), f: CAST('nan' AS FLOAT)});
+---- ok
+-STATEMENT MATCH (n:E) WHERE n.d = 5.0 RETURN n.id;
+---- 1
+1
+-STATEMENT MATCH (n:E) WHERE n.f <> 5.0 RETURN n.id;
+---- 1
+0
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (n:E {d: 5.0}) RETURN n.id;
+---- 1
+1
+-STATEMENT MATCH (n:E) WHERE n.d <> 5.0 RETURN n.id;
+---- 1
+0
+
+-CASE ZoneMapNaNOnly
+-STATEMENT CREATE NODE TABLE E(id INT64, d DOUBLE, f FLOAT, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE (:E {id: 0, d: CAST('nan' AS DOUBLE), f: CAST('nan' AS FLOAT)});
+---- ok
+-STATEMENT MATCH (n:E) WHERE n.d = 5.0 RETURN n.id;
+---- 0
+-STATEMENT MATCH (n:E) WHERE n.d <> 5.0 RETURN n.id;
+---- 1
+0
+-STATEMENT MATCH (n:E) WHERE n.f < 5.0 OR n.f >= 5.0 RETURN n.id;
+---- 0
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (n:E) WHERE n.f <> 5.0 RETURN n.id;
+---- 1
+0
+-STATEMENT MATCH (n:E) WHERE n.d = 5.0 RETURN n.id;
+---- 0
+
+-CASE ZoneMapNaNAcrossNamespaces
+-STATEMENT CREATE NAMESPACE ns;
+---- ok
+-STATEMENT CREATE NODE TABLE E IN GLOBAL, ns (id INT64, w DOUBLE, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE (:E {id: 0, w: CAST('nan' AS DOUBLE)} IN GLOBAL);
+---- ok
+-STATEMENT CREATE (:E {id: 7, w: 5.0} IN ns);
+---- ok
+-STATEMENT USE NAMESPACE ns;
+---- ok
+-STATEMENT MATCH (n:E) WHERE n.w = 5.0 RETURN n.id;
+---- 1
+7
+-STATEMENT MATCH (n:E {w: 5.0}) RETURN n.id;
+---- 1
+7
+
+# NaN bounds on disk: two NaN bit patterns are not CONSTANT-compressed, so a checkpointed
+# all-NaN chunk keeps NaN bounds and the SET below is written in place.
+-CASE ZoneMapNaNOnlyOnDiskThenUpdatedInPlace
+-STATEMENT CREATE NODE TABLE E(id INT64, d DOUBLE, f FLOAT, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE (:E {id: 0, d: CAST('nan' AS DOUBLE), f: CAST('nan' AS FLOAT)}),
+                  (:E {id: 1, d: -CAST('nan' AS DOUBLE), f: -CAST('nan' AS FLOAT)}),
+                  (:E {id: 2, d: CAST('nan' AS DOUBLE), f: CAST('nan' AS FLOAT)});
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (n:E {id: 1}) SET n.d = 9.0, n.f = 9.0;
+---- ok
+-STATEMENT MATCH (n:E) WHERE n.d = 9.0 RETURN n.id;
+---- 1
+1
+-STATEMENT MATCH (n:E {f: 9.0}) RETURN n.id;
+---- 1
+1
+-STATEMENT MATCH (n:E) WHERE n.d <> 9.0 RETURN n.id;
+---- 2
+0
+2
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (n:E) WHERE n.d = 9.0 RETURN n.id;
+---- 1
+1
+-STATEMENT MATCH (n:E) RETURN n.id, n.d, n.f;
+---- 3
+0|nan|nan
+1|9.000000|9.000000
+2|nan|nan
+
+# A CONSTANT-compressed all-NaN chunk keeps its NaN bounds as the stored value; a different
+# value written into it is not written in place, so the stored NaNs must survive.
+-CASE ZoneMapNaNConstantChunkUpdated
+-STATEMENT CREATE NODE TABLE E(id INT64, d DOUBLE, PRIMARY KEY(id));
+---- ok
+-STATEMENT UNWIND range(0, 2) AS i CREATE (:E {id: i, d: CAST('nan' AS DOUBLE)});
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (n:E {id: 1}) SET n.d = 9.0;
+---- ok
+-STATEMENT CHECKPOINT;
+---- ok
+-STATEMENT MATCH (n:E) RETURN n.id, n.d;
+---- 3
+0|nan
+1|9.000000
+2|nan
+-STATEMENT MATCH (n:E) WHERE n.d = 9.0 RETURN n.id;
+---- 1
+1
+-STATEMENT MATCH (n:E) WHERE n.d <> 9.0 RETURN n.id;
+---- 2
+0
+2

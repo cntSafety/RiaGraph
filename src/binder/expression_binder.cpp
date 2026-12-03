@@ -127,6 +127,28 @@ static bool isNumericOneLiteral(const Expression& expression) {
     }
 }
 
+// A literal the binder puts in place of an expression whose value it knows -- label(t) of a
+// single-label t, length(p) of a fixed-length path, keys(n), label(NULL), NOT true -- reads as its
+// value, and NULL reads as nothing, so an unaliased result column was named T, 1 or "" (#215). It
+// reads as the text it replaced instead, which is also how Neo4j names the column. A literal as
+// written, an aliased one (constant folding aliases its result) and one that has a text of its own
+// (namespace(x) of an implicitly global x reads as NAMESPACE(x._ID)) keep their names. The text is
+// not an alias, so a WITH item still needs its AS.
+std::shared_ptr<Expression> ExpressionBinder::nameAsWritten(
+    const ParsedExpression& parsedExpression, std::shared_ptr<Expression> expression) const {
+    if (expression->expressionType != ExpressionType::LITERAL ||
+        parsedExpression.getExpressionType() == ExpressionType::LITERAL || expression->hasAlias() ||
+        binder->scope.contains(*expression)) {
+        return expression;
+    }
+    auto& literal = expression->constCast<LiteralExpression>();
+    if (literal.hasText()) {
+        return expression;
+    }
+    return std::make_shared<LiteralExpression>(literal.getValue(), literal.getUniqueName(),
+        parsedExpression.toString());
+}
+
 std::shared_ptr<Expression> ExpressionBinder::bindExpression(
     const ParsedExpression& parsedExpression) {
     // Normally u can only reference an existing expression through alias which is a parsed
@@ -189,7 +211,7 @@ std::shared_ptr<Expression> ExpressionBinder::bindExpression(
     if (ConstantExpressionVisitor::needFold(*expression)) {
         return tryFoldExpression(expression);
     }
-    return expression;
+    return nameAsWritten(parsedExpression, std::move(expression));
 }
 
 std::shared_ptr<Expression> ExpressionBinder::simplifyExpression(

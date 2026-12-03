@@ -477,9 +477,7 @@ std::unique_ptr<ParsedExpression> Transformer::transformStructLiteral(
 
 std::unique_ptr<ParsedExpression> Transformer::transformParameterExpression(
     CypherParser::OC_ParameterContext& ctx) {
-    auto parameterName =
-        ctx.oC_SymbolicName() ? ctx.oC_SymbolicName()->getText() : ctx.DecimalInteger()->getText();
-    return std::make_unique<ParsedParameterExpression>(parameterName, ctx.getText());
+    return std::make_unique<ParsedParameterExpression>(transformParameterName(ctx), ctx.getText());
 }
 
 std::unique_ptr<ParsedExpression> Transformer::transformParenthesizedExpression(

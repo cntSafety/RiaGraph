@@ -358,6 +358,7 @@ void TransactionManager::reclaimDroppedTablesIfIdleNoLock(main::ClientContext& c
 void TransactionManager::registerTransactionNoLock(transaction_t transactionID,
     transaction_t startTS) {
     openTxnStartTS[transactionID] = startTS;
+    cachedOpenTxnCount.store(openTxnStartTS.size(), std::memory_order_release);
     const auto horizon = cachedHorizon.load(std::memory_order_relaxed);
     if (horizon == INVALID_TRANSACTION || startTS < horizon) {
         cachedHorizon.store(startTS, std::memory_order_release);
@@ -373,6 +374,7 @@ void TransactionManager::recomputeHorizonNoLock() {
         }
     }
     cachedHorizon.store(horizon, std::memory_order_release);
+    cachedOpenTxnCount.store(openTxnStartTS.size(), std::memory_order_release);
 }
 
 transaction_t TransactionManager::snapshotHorizon() {

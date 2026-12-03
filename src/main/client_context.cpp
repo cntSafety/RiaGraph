@@ -14,6 +14,7 @@
 #include "common/task_system/progress_bar.h"
 #include "extension/extension.h"
 #include "extension/extension_manager.h"
+#include "function/schema/namespace_functions.h"
 #include "graph/graph_entry_set.h"
 #include "main/attached_database.h"
 #include "main/database.h"
@@ -471,6 +472,8 @@ std::unique_ptr<QueryResult> ClientContext::executeWithParams(PreparedStatement*
             cachedStatement->columnNames = std::move(newCachedStatement->columnNames);
             cachedStatement->boundParameters = std::move(newCachedStatement->boundParameters);
             cachedStatement->hasBakedParameters = newCachedStatement->hasBakedParameters;
+            cachedStatement->namespaceSelectorSources =
+                std::move(newCachedStatement->namespaceSelectorSources);
             cachedStatement->planVersion = newCachedStatement->planVersion;
             cachedStatement->namespaceSelectionGeneration =
                 newCachedStatement->namespaceSelectionGeneration;
@@ -703,6 +706,7 @@ ClientContext::PrepareResult ClientContext::prepareNoLock(
                 cachedStatement->boundParameters = expressionBinder->getBoundParameters();
                 cachedStatement->hasBakedParameters =
                     hasBakedParameters(cachedStatement->boundParameters);
+                cachedStatement->namespaceSelectorSources = binder.getNamespaceSelectorSources();
             },
             preparedStatement->isReadOnly(),
             preparedStatement->getStatementType() == StatementType::TRANSACTION,
@@ -898,6 +902,11 @@ std::unique_ptr<QueryResult> ClientContext::executeNoLock(PreparedStatement* pre
                     rebindStalePlan_ = transactionContext->isAutoTransaction();
                     throw RuntimeException("Schema or namespace selection changed while starting "
                                            "the statement; retry the query.");
+                }
+                // A read selector parameter must name existing namespaces whatever the data,
+                // as a written selector must when it is bound: resolve each for this value.
+                for (const auto& source : cachedStatement->namespaceSelectorSources) {
+                    source->resolve(Transaction::Get(*this));
                 }
                 const auto profiler = std::make_unique<Profiler>();
                 profiler->enabled = cachedStatement->logicalPlan->isProfile();

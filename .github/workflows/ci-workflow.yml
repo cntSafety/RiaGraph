@@ -80,7 +80,7 @@ jobs:
     name: sanity checks
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Check source headers for include guards
         run: ./scripts/check-include-guards.sh src/include
@@ -116,15 +116,19 @@ jobs:
           python3 scripts/generate_wal_typespec.py
           git diff --exit-code -- src/include/storage/wal/record src/storage/wal/records
 
+  # clang-format 18 is the formatting contract, not the Alpine release: 3.24
+  # still ships clang18-extra-tools (18.1.8; 3.20 had 18.1.6, which formats the
+  # tree identically). Keep it in step with ci-musl-test-workflow.yml, and move
+  # to another clang-format major only with a reformat commit.
   clang-format:
     runs-on: ubuntu-24.04
     container:
-      image: alpine:3.20
+      image: alpine:3.24
     steps:
       - name: Install clang-format dependencies
         run: apk add --no-cache git python3 clang18-extra-tools
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ github.event.pull_request.head.repo.full_name }}
           ref: ${{ github.event.pull_request.head.ref }}
@@ -146,10 +150,10 @@ jobs:
       WERROR: ${{ matrix.platform == 'windows' && '0' || '1' }}
       EXTRA_CMAKE_FLAGS: ${{ matrix.platform == 'windows' && '-DCMAKE_POLICY_DEFAULT_CMP0141=NEW -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded -DBUILD_STATIC_RIAG=FALSE' || '' }}
     steps:
-      - uses: ilammy/msvc-dev-cmd@v1
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         if: matrix.platform == 'windows'
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Checkout dataset and benchmarks
         run: |
@@ -160,18 +164,11 @@ jobs:
       # a stock ubuntu-latest runner (ar fails with "No space left on device").
       - name: Free disk space on Ubuntu runner
         if: matrix.platform == 'linux'
-        uses: kfir4444/free-disk-space@main
-        with:
-          tool-cache: true
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          swap-storage: true
+        uses: ./.github/actions/free-disk-space
 
       - name: Setup ccache
         if: matrix.platform != 'windows'
-        uses: hendrikmuhs/ccache-action@v1.2
+        uses: hendrikmuhs/ccache-action@dbeefd73e8e2ffc1bbc412570072735eb4db3607 # v1.2.25
         with:
           key: minimal-test-${{ runner.os }}-${{ github.ref }}
           max-size: 2G
@@ -197,7 +194,7 @@ jobs:
 
       - name: Restore ccache directory (Windows)
         if: matrix.platform == 'windows'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: D:\c
           key: minimal-test-${{ runner.os }}-${{ github.ref }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -312,7 +309,7 @@ jobs:
 
       - name: Save ccache directory (Windows)
         if: always() && matrix.platform == 'windows'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: D:\c
           key: minimal-test-${{ runner.os }}-${{ github.ref }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -340,7 +337,7 @@ jobs:
       AZURE_PUBLIC_CONTAINER: ${{ secrets.AZURE_PUBLIC_CONTAINER }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Checkout extensions
         run: |
@@ -348,19 +345,12 @@ jobs:
           git submodule update --init extension dataset benchmark
 
       - name: Free disk space on Ubuntu runner
-        uses: kfir4444/free-disk-space@main
-        with:
-          tool-cache: true
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          swap-storage: true
+        uses: ./.github/actions/free-disk-space
 
       - name: Setup pixi
-        uses: prefix-dev/setup-pixi@v0.9.4
+        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
         with:
-          pixi-version: v0.68.1
+          pixi-version: v0.84.2
           cache: false
           activate-environment: true
 
@@ -372,7 +362,7 @@ jobs:
           "$HOME/.local/bin/dbc" install --level user duckdb
 
       - name: Setup ccache
-        uses: hendrikmuhs/ccache-action@v1.2
+        uses: hendrikmuhs/ccache-action@dbeefd73e8e2ffc1bbc412570072735eb4db3607 # v1.2.25
         with:
           key: minimal-extension-test-${{ runner.os }}-${{ github.ref }}
           max-size: 2G

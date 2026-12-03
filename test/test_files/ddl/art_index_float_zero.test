@@ -1,0 +1,154 @@
+-DATASET CSV empty
+--
+
+# -0.0 = 0.0 is true, so an ART index must hold the two zeros under one key (#295): a lookup for
+# either finds the rows holding the other, as the same predicate does on a table without the
+# index. `d.w + 0.0 = 0.0` is the form the index does not serve.
+
+-DEFINE_STATEMENT_BLOCK CREATE_ZEROS [
+-STATEMENT CREATE NODE TABLE D(id INT64, w DOUBLE, PRIMARY KEY (id));
+---- ok
+-STATEMENT CREATE NODE TABLE F(id INT64, w FLOAT, PRIMARY KEY (id));
+---- ok
+-STATEMENT CREATE (:D {id: 1, w: -0.0}), (:D {id: 2, w: 0.0}), (:D {id: 3, w: 1.0}), (:D {id: 4, w: -1.0}), (:D {id: 5});
+---- ok
+-STATEMENT CREATE (:F {id: 1, w: CAST(-0.0 AS FLOAT)}), (:F {id: 2, w: CAST(0.0 AS FLOAT)}), (:F {id: 3, w: CAST(1.0 AS FLOAT)}), (:F {id: 4, w: CAST(-1.0 AS FLOAT)}), (:F {id: 5});
+---- ok
+]
+
+-DEFINE_STATEMENT_BLOCK CHECK_ZEROS [
+-STATEMENT MATCH (d:D) WHERE d.w = 0.0 RETURN d.id;
+---- 2
+1
+2
+-STATEMENT MATCH (d:D) WHERE d.w = -0.0 RETURN d.id;
+---- 2
+1
+2
+-STATEMENT MATCH (d:D) WHERE d.w + 0.0 = 0.0 RETURN d.id;
+---- 2
+1
+2
+-STATEMENT MATCH (d:D) WHERE d.w >= 0.0 RETURN d.id;
+---- 3
+1
+2
+3
+-STATEMENT MATCH (d:D) WHERE d.w <= -0.0 RETURN d.id;
+---- 3
+1
+2
+4
+-STATEMENT MATCH (d:D) WHERE d.w > -0.0 RETURN d.id;
+---- 1
+3
+-STATEMENT MATCH (d:D) WHERE d.w < 0.0 RETURN d.id;
+---- 1
+4
+-STATEMENT MATCH (d:D) WHERE d.w = 1.0 RETURN d.id;
+---- 1
+3
+-STATEMENT MATCH (f:F) WHERE f.w = CAST(0.0 AS FLOAT) RETURN f.id;
+---- 2
+1
+2
+-STATEMENT MATCH (f:F) WHERE f.w = CAST(-0.0 AS FLOAT) RETURN f.id;
+---- 2
+1
+2
+-STATEMENT MATCH (f:F) WHERE f.w = CAST(-1.0 AS FLOAT) RETURN f.id;
+---- 1
+4
+]
+
+-CASE IndexBuiltOverBothZeros
+-INSERT_STATEMENT_BLOCK CREATE_ZEROS
+-STATEMENT CREATE ART INDEX d_w FOR (d:D) ON (d.w);
+---- ok
+-STATEMENT CREATE ART INDEX f_w FOR (f:F) ON (f.w);
+---- ok
+-STATEMENT EXPLAIN MATCH (d:D) WHERE d.w = -0.0 RETURN d.id;
+---- ok
+-INSERT_STATEMENT_BLOCK CHECK_ZEROS
+-STATEMENT CHECKPOINT;
+---- ok
+-INSERT_STATEMENT_BLOCK CHECK_ZEROS
+-RELOADDB
+-INSERT_STATEMENT_BLOCK CHECK_ZEROS
+
+-CASE RowsInsertedAndSetUnderTheIndex
+-STATEMENT CREATE NODE TABLE D(id INT64, w DOUBLE, PRIMARY KEY (id));
+---- ok
+-STATEMENT CREATE NODE TABLE F(id INT64, w FLOAT, PRIMARY KEY (id));
+---- ok
+-STATEMENT CREATE ART INDEX d_w FOR (d:D) ON (d.w);
+---- ok
+-STATEMENT CREATE ART INDEX f_w FOR (f:F) ON (f.w);
+---- ok
+-STATEMENT CREATE (:D {id: 1, w: 0.0}), (:D {id: 2, w: -0.0}), (:D {id: 3, w: 1.0}), (:D {id: 4, w: -1.0}), (:D {id: 5});
+---- ok
+-STATEMENT CREATE (:F {id: 1, w: CAST(0.0 AS FLOAT)}), (:F {id: 2, w: CAST(-0.0 AS FLOAT)}), (:F {id: 3, w: CAST(1.0 AS FLOAT)}), (:F {id: 4, w: CAST(-1.0 AS FLOAT)}), (:F {id: 5});
+---- ok
+-INSERT_STATEMENT_BLOCK CHECK_ZEROS
+# From one zero to the other and back: the row keeps its one entry.
+-STATEMENT MATCH (d:D {id: 1}) SET d.w = -0.0;
+---- ok
+-STATEMENT MATCH (f:F {id: 1}) SET f.w = CAST(-0.0 AS FLOAT);
+---- ok
+-INSERT_STATEMENT_BLOCK CHECK_ZEROS
+-STATEMENT MATCH (d:D {id: 2}) SET d.w = 0.0;
+---- ok
+-STATEMENT MATCH (f:F {id: 2}) SET f.w = CAST(0.0 AS FLOAT);
+---- ok
+-INSERT_STATEMENT_BLOCK CHECK_ZEROS
+-STATEMENT CHECKPOINT;
+---- ok
+-INSERT_STATEMENT_BLOCK CHECK_ZEROS
+# Away from zero and back to the other zero.
+-STATEMENT MATCH (d:D {id: 3}) SET d.w = -0.0;
+---- ok
+-STATEMENT MATCH (d:D) WHERE d.w = 0.0 RETURN d.id;
+---- 3
+1
+2
+3
+-STATEMENT MATCH (d:D {id: 1}) SET d.w = 2.0;
+---- ok
+-STATEMENT MATCH (d:D) WHERE d.w = -0.0 RETURN d.id;
+---- 2
+2
+3
+-STATEMENT MATCH (d:D {id: 2}) DELETE d;
+---- ok
+-STATEMENT MATCH (d:D) WHERE d.w = 0.0 RETURN d.id;
+---- 1
+3
+-RELOADDB
+-STATEMENT MATCH (d:D) WHERE d.w = 0.0 RETURN d.id;
+---- 1
+3
+
+# As a primary key the two zeros are one key, for the ART index as for the hash index.
+-CASE ZerosAreOnePrimaryKey
+-STATEMENT CALL enable_default_hash_index=false;
+---- ok
+-STATEMENT CREATE NODE TABLE P(w DOUBLE, n INT64, PRIMARY KEY (w));
+---- ok
+-STATEMENT CREATE ART INDEX p_pk FOR (p:P) ON (p.w);
+---- ok
+-STATEMENT CALL enable_default_hash_index=true;
+---- ok
+-STATEMENT CREATE (:P {w: -0.0, n: 1}), (:P {w: 1.0, n: 2});
+---- ok
+-STATEMENT MATCH (p:P) WHERE p.w = 0.0 RETURN p.n;
+---- 1
+1
+-STATEMENT MATCH (p:P {w: -0.0}) RETURN p.n;
+---- 1
+1
+-STATEMENT CREATE (:P {w: 0.0, n: 3});
+---- error
+Runtime exception: Found duplicated primary key value 0.000000, which violates the uniqueness constraint of the primary key column.
+-STATEMENT MATCH (p:P) RETURN count(*);
+---- 1
+2

@@ -24,15 +24,29 @@ f_group_pos_set LogicalOrderBy::getGroupsPosToFlatten() {
     // more complicated cases, e.g., when there are 2 factorization groups, FactorizedTable
     // cannot read back a flat column into an unflat std::vector.
     auto childSchema = children[0]->getSchema();
-    if (childSchema->getNumGroups() > 1) {
-        return FlattenAll::getGroupsPosToFlatten(expressionsToOrderBy, *childSchema);
+    if (childSchema->getNumGroups() <= 1) {
+        return f_group_pos_set{};
     }
-    return f_group_pos_set{};
+    // TOP_K counts SKIP and LIMIT in output rows, and a payload left unflat in another group
+    // makes one input row stand for several of them (#248). It needs no flatten here for that:
+    // the operator checks such a row against its boundary once and then appends the output rows
+    // it stands for one by one (TopKBuffer::appendPayloadRows), which a flatten below it would
+    // make it do for every one of them (#319).
+    return FlattenAll::getGroupsPosToFlatten(expressionsToOrderBy, *childSchema);
 }
 
 void LogicalOrderBy::computeFactorizedSchema() {
     createEmptySchema();
     auto childSchema = children[0]->getSchema();
+    if (isTopK()) {
+        // TOP_K stores one flat row per output row, whatever group its values came from, and
+        // scans them back into one group.
+        auto groupPos = schema->createGroup();
+        for (auto& expression : childSchema->getExpressionsInScope()) {
+            schema->insertToGroupAndScope(expression, groupPos);
+        }
+        return;
+    }
     SinkOperatorUtil::recomputeSchema(*childSchema, childSchema->getExpressionsInScope(), *schema);
 }
 

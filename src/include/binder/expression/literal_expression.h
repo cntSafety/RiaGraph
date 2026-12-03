@@ -20,6 +20,7 @@ public:
           text{std::move(text)} {}
 
     bool isNull() const { return value.isNull(); }
+    bool hasText() const { return !text.empty(); }
 
     void cast(const common::LogicalType& type) override;
 

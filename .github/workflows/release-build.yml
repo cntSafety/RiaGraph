@@ -1,12 +1,16 @@
 # Builds the release artifacts from the released sources.
 #
-# This workflow runs in the public RiaGraph repository, started by
+# For a release this workflow runs in the public RiaGraph repository, started by
 # `Release (all repos)` in RiaGraphDev once the release has been published
 # there (it can also be started by hand). It builds from the tag alone: the
 # submodules it checks out are the public repositories, so the artifacts cannot
 # contain anything that was not released. The `plan` job records the commits and
 # repositories that went in (SOURCES.txt, attached to the release) and fails if
 # any submodule does not point at a public repository.
+#
+# For a prerelease, `Release (all repos)` starts it in RiaGraphDev itself, on
+# the Dev tag: the same build from the private sources, attached to the Dev
+# prerelease, and nothing public (RiaGraphDev#202).
 #
 #   plan      checks the inputs, pins the commit, writes SOURCES.txt
 #   engine    compiles the engine once per selected platform (build-engine.yml)
@@ -19,8 +23,11 @@
 #
 # The release is the draft that publish-public.yml created. It stays a draft
 # when any selected build fails, so a release only becomes visible once all of
-# it built. `publish: false` builds without touching any release (the artifacts
-# are kept as workflow artifacts), which is also how to rehearse in RiaGraphDev.
+# it built. A Dev prerelease is already published when its build starts; it
+# gets the assets added and keeps its state, and it gets none when any selected
+# build fails. `publish: false` builds without touching any release (the
+# artifacts are kept as workflow artifacts), which is also how to rehearse in
+# RiaGraphDev.
 name: Release build
 
 run-name: Release build ${{ inputs.version }}${{ inputs.dispatch_id != '' && format(' [{0}]', inputs.dispatch_id) || '' }}
@@ -111,7 +118,7 @@ jobs:
       sha: ${{ steps.plan.outputs.sha }}
       platforms: ${{ steps.plan.outputs.platforms }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.version }}
           persist-credentials: false
@@ -205,7 +212,8 @@ jobs:
 
       # The proof that the build uses released sources only. In the public
       # repository every submodule must be another public repository; the Dev
-      # repositories name Dev submodules, so a rehearsal there only reports them.
+      # repositories name Dev submodules, so a rehearsal or a prerelease build
+      # there only reports them.
       - name: Record the sources
         env:
           VERSION: ${{ inputs.version }}
@@ -247,7 +255,7 @@ jobs:
           { echo '```'; cat SOURCES.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           [ "$bad" = 0 ]
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: asset-sources
           path: SOURCES.txt
@@ -316,7 +324,7 @@ jobs:
       contents: write
     steps:
       - name: Download the packages
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: asset-*
           merge-multiple: true
@@ -324,7 +332,7 @@ jobs:
 
       - name: Download the libriag and CLI archives
         if: ${{ inputs.libriag }}
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: "{libriag*,riag_cli*}"
           merge-multiple: true
@@ -345,9 +353,13 @@ jobs:
           { echo '### Release assets'; echo '```'; cat SHA256SUMS; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       # Files go onto the draft first and the release is published afterwards,
-      # so that a release is complete from the moment it is visible.
+      # so that a release is complete from the moment it is visible. A release
+      # that exists keeps its draft and prerelease state when it is updated,
+      # and only a draft is published, so the published Dev prerelease just
+      # gets the files and stays a prerelease. Uploading to a published
+      # release needs immutable releases off, as they are in RiaGraphDev.
       - name: Attach to the release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: ${{ inputs.version }}
           files: assets/*
@@ -355,7 +367,7 @@ jobs:
           fail_on_unmatched_files: true
 
       - name: Publish the release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
           tag_name: ${{ inputs.version }}
           draft: false

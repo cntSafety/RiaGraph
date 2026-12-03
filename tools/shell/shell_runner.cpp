@@ -13,8 +13,37 @@
 #include "main/db_config.h"
 #include "printer/printer_factory.h"
 
+#ifdef _WIN32
+#include "common/windows_utils.h"
+// shellapi.h needs windows.h, which windows_utils.h includes.
+#include <shellapi.h>
+#endif
+
 using namespace riag::main;
 using namespace riag::common;
+
+// Every path in RiaGraph is UTF-8, but on Windows the C runtime hands main() its arguments in
+// the ANSI code page: a database path with a character such as "ü" arrived as bytes that are not
+// UTF-8 and was rejected or named another file (RiaGraphDev#225). Read the command line as UTF-16
+// there and convert it; elsewhere argv already carries the bytes the user typed.
+static std::vector<std::string> getUTF8Arguments(int argc, char* argv[]) {
+    std::vector<std::string> arguments;
+#ifdef _WIN32
+    int wideArgc = 0;
+    LPWSTR* wideArgv = CommandLineToArgvW(GetCommandLineW(), &wideArgc);
+    if (wideArgv != nullptr) {
+        for (auto i = 0; i < wideArgc; ++i) {
+            arguments.push_back(WindowsUtils::unicodeToUTF8(wideArgv[i]));
+        }
+        LocalFree(wideArgv);
+        return arguments;
+    }
+#endif
+    for (auto i = 0; i < argc; ++i) {
+        arguments.emplace_back(argv[i]);
+    }
+    return arguments;
+}
 
 int setConfigOutputMode(const std::string& mode, ShellConfig& shell) {
     shell.printer = PrinterFactory::getPrinter(PrinterTypeUtils::fromString(mode));
@@ -36,7 +65,8 @@ void addInitFileDirToSearchPath(const std::shared_ptr<Connection>& conn,
     if (initDirPath.empty()) {
         initDirPath = "/";
     } else if (initFile.find("://") == std::string::npos) {
-        initDirPath = std::filesystem::absolute(initDirPath).lexically_normal().string();
+        initDirPath = FileSystem::pathToUTF8(
+            std::filesystem::absolute(FileSystem::pathFromUTF8(initDirPath)).lexically_normal());
     }
     auto clientConfig = conn->getClientContext()->getClientConfigUnsafe();
     auto& fileSearchPath = clientConfig->fileSearchPath;
@@ -143,16 +173,12 @@ int main(int argc, char* argv[]) {
         {'i', "init"});
 
     std::vector<std::string> lCaseArgsStrings;
-    for (auto i = 0; i < argc; ++i) {
-        std::string arg = argv[i];
+    for (auto& arg : getUTF8Arguments(argc, argv)) {
         if (arg.size() > 1 && arg[0] == '-') {
-            std::string lArg = arg;
-            std::transform(lArg.begin(), lArg.end(), lArg.begin(),
+            std::transform(arg.begin(), arg.end(), arg.begin(),
                 [](unsigned char c) { return std::tolower(c); });
-            lCaseArgsStrings.push_back(lArg);
-        } else {
-            lCaseArgsStrings.push_back(argv[i]);
         }
+        lCaseArgsStrings.push_back(std::move(arg));
     }
     std::vector<char*> lCaseArgs;
     for (auto& arg : lCaseArgsStrings) {
@@ -208,7 +234,7 @@ int main(int argc, char* argv[]) {
         auto homeDir = ClientContext::getUserHomeDir();
         if (!homeDir.empty()) {
             pathToHistory = std::string(homeDir) + "/.riag/";
-            if (std::filesystem::create_directories(pathToHistory) != 0) {
+            if (std::filesystem::create_directories(FileSystem::pathFromUTF8(pathToHistory)) != 0) {
                 std::cerr << "Warning: failed to create directory: " << pathToHistory << '\n';
                 pathToHistory = "";
             }

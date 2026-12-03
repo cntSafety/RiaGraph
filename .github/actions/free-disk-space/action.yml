@@ -1,0 +1,50 @@
+name: Free disk space
+description: >
+  Deletes the preinstalled SDKs a RiaGraph build does not use from a GitHub
+  hosted Ubuntu runner. The RelWithDebInfo build plus the bundled static
+  libriag.a outgrow the free space of a stock runner (ar fails with "No space
+  left on device"). This replaces kfir4444/free-disk-space@main, a personal
+  fork of a fork used from a mutable branch in jobs that carry cloud
+  credentials (RiaGraphDev#251). All that action did was the removals below,
+  so they live here instead of in third-party code.
+
+runs:
+  using: composite
+  steps:
+    - name: Remove unused SDKs
+      shell: bash
+      run: |
+        set -euo pipefail
+        before=$(df --output=avail -B1M / | tail -n 1)
+        df -h /
+
+        # The same directories the replaced action removed (android, dotnet,
+        # haskell, tool-cache), plus /usr/local/.ghcup, where newer images
+        # keep Haskell. AGENT_TOOLSDIRECTORY is the hosted tool cache
+        # (setup-python, setup-node, CodeQL); no job that uses this action
+        # sets up a tool from it. A path the image no longer has is a no-op.
+        sudo rm -rf \
+          /usr/local/lib/android \
+          /usr/share/dotnet \
+          /opt/ghc /usr/local/.ghcup \
+          "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}"
+
+        # The replaced action's "large-packages" ran apt-get remove over
+        # browsers, cloud CLIs, PowerShell and LLVM, which took minutes and
+        # failed silently whenever one name was missing. Deleting their
+        # install directories frees the same space at once and leaves the
+        # system compilers alone.
+        sudo rm -rf \
+          /usr/local/share/powershell \
+          /usr/local/share/chromium \
+          /opt/microsoft /opt/google /opt/az \
+          /usr/lib/google-cloud-sdk \
+          /usr/share/swift
+
+        # Swap, as before. On hosted runners the file sits on the /mnt disk.
+        sudo swapoff -a || true
+        sudo rm -f /mnt/swapfile /swapfile
+
+        df -h /
+        after=$(df --output=avail -B1M / | tail -n 1)
+        echo "Freed $(( (after - before) / 1024 )) GiB on /"

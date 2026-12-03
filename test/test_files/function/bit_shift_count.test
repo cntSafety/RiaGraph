@@ -1,0 +1,36 @@
+-DATASET CSV EMPTY
+
+--
+
+# << and >> applied the raw INT64 count, which is undefined behaviour outside 0..63; a release
+# build masked it to 6 bits (256 >> 64 returned 256). A count outside 0..63 now shifts every bit
+# out and returns 0, for both operators, any left operand and negative counts (RiaGraphDev#246).
+# Literal operands are constant folded at prepare time; UNWIND keeps the count a runtime value.
+
+-CASE BitShiftCount
+-LOG OutOfRangeCountsFolded
+-STATEMENT RETURN 1 >> 64, 256 >> 64, 8 >> 65, 1 << 64, 1 << -1, 1 >> -1;
+---- 1
+0|0|0|0|0|0
+-STATEMENT RETURN -1 >> 64, -1 << 64, -8 >> -1, 1 << 9223372036854775807, 1 >> -9223372036854775807 - 1;
+---- 1
+0|0|0|0|0
+-LOG OutOfRangeCountsAtRuntime
+-STATEMENT UNWIND [64, 65, -1, 1000, -9223372036854775807 - 1, 9223372036854775807] AS s RETURN s, 1 << s, 256 >> s, -1 >> s, -1 << s;
+---- 6
+-1|0|0|0|0
+-9223372036854775808|0|0|0|0
+1000|0|0|0|0
+64|0|0|0|0
+65|0|0|0|0
+9223372036854775807|0|0|0|0
+-LOG InRangeCountsUnchanged
+-STATEMENT UNWIND [0, 1, 62, 63] AS s RETURN s, 1 << s, 256 >> s, -1 >> s, -1 << s;
+---- 4
+0|1|256|-1|-1
+1|2|128|-1|-2
+62|4611686018427387904|0|-1|-4611686018427387904
+63|-9223372036854775808|0|-1|-9223372036854775808
+-STATEMENT RETURN 1 << 63, 3 << 62, -1 << 1, -9223372036854775807 - 1 >> 63, 9223372036854775807 >> 62;
+---- 1
+-9223372036854775808|-4611686018427387904|-2|-1|1

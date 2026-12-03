@@ -6,7 +6,8 @@
 # relationship, so a neighbour reached over parallel edges appears in it several times and every
 # combination of those relationships is a match. Expected values are brute-force counts over each
 # case's edge list (w numbers the edges from 1); the hash-join plan of the same pattern is run
-# alongside and must agree.
+# alongside and must agree. An undirected leg matches each relationship once, a self-loop
+# included (#188).
 
 -CASE IntersectParallelClosingEdge
 # Two middle nodes reach c, and a reaches c over two parallel edges (#173).
@@ -190,7 +191,7 @@
            HINT (((a JOIN e1) JOIN b) MULTI_JOIN e2 MULTI_JOIN e3) JOIN c
            RETURN COUNT(*), SUM(e1.w + 2 * e2.w + 3 * e3.w);
 ---- 1
-39|793
+29|643
 -LOG Four-clique, forced Intersect
 -STATEMENT MATCH (a:P)-[e1:K]->(b:P)-[e2:K]->(c:P), (a)-[e3:K]->(c), (a)-[e4:K]->(d:P), (b)-[e5:K]->(d), (c)-[e6:K]->(d)
            HINT (((((a JOIN e1) JOIN b) MULTI_JOIN e2 MULTI_JOIN e3) JOIN c) MULTI_JOIN e4 MULTI_JOIN e5 MULTI_JOIN e6) JOIN d
@@ -331,7 +332,7 @@
            HINT (((a JOIN e1) JOIN b) MULTI_JOIN e2 MULTI_JOIN e3) JOIN c
            RETURN COUNT(*), SUM(e1.w + 2 * e2.w + 3 * e3.w);
 ---- 1
-1327|201733
+1193|182148
 -LOG Four-clique, forced Intersect
 -STATEMENT MATCH (a:P)-[e1:K]->(b:P)-[e2:K]->(c:P), (a)-[e3:K]->(c), (a)-[e4:K]->(d:P), (b)-[e5:K]->(d), (c)-[e6:K]->(d)
            HINT (((((a JOIN e1) JOIN b) MULTI_JOIN e2 MULTI_JOIN e3) JOIN c) MULTI_JOIN e4 MULTI_JOIN e5 MULTI_JOIN e6) JOIN d

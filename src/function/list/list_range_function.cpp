@@ -1,12 +1,32 @@
+#include <limits>
+#include <type_traits>
+
+#include "common/exception/overflow.h"
 #include "common/exception/runtime.h"
 #include "common/type_utils.h"
 #include "function/list/vector_list_functions.h"
 #include "function/scalar_function.h"
+#include <format>
 
 using namespace riag::common;
 
 namespace riag {
 namespace function {
+
+// Unsigned counterpart of an integer type: holds the distance between any two of its values.
+// int128_t has no std::make_unsigned, so the 128-bit types map to uint128_t by hand.
+template<typename T>
+struct RangeUnsigned {
+    using type = std::make_unsigned_t<T>;
+};
+template<>
+struct RangeUnsigned<int128_t> {
+    using type = uint128_t;
+};
+template<>
+struct RangeUnsigned<uint128_t> {
+    using type = uint128_t;
+};
 
 struct Range {
     // range function:
@@ -29,23 +49,67 @@ struct Range {
         operation(start, end, step, result, leftVector, resultVector);
     }
 
+    // hi - lo for lo <= hi, computed in the unsigned counterpart of T. The true distance always
+    // fits there, while hi - lo in T itself wraps for unsigned T (no "negative" result to test)
+    // and overflows for signed T across the full range.
+    template<typename T>
+    static typename RangeUnsigned<T>::type distance(const T& lo, const T& hi) {
+        using U = typename RangeUnsigned<T>::type;
+        if constexpr (std::is_same_v<U, uint128_t>) {
+            // Two's-complement subtraction on the raw words: the checked operator- of
+            // int128_t/uint128_t would throw where the bit patterns compare the other way round.
+            const auto hiHigh = static_cast<uint64_t>(hi.high);
+            const auto loHigh = static_cast<uint64_t>(lo.high);
+            return uint128_t{hi.low - lo.low, hiHigh - loHigh - (hi.low < lo.low ? 1 : 0)};
+        } else {
+            return static_cast<U>(static_cast<U>(hi) - static_cast<U>(lo));
+        }
+    }
+
     template<typename T>
     static void operation(T& start, T& end, T& step, list_entry_t& result,
         ValueVector& /*inputVector*/, ValueVector& resultVector) {
         if (step == 0) {
             throw RuntimeException("Step of range cannot be 0.");
         }
+        const T zero = 0;
+        const bool ascending = step > zero;
+        // Compare before subtracting: for unsigned T, end - start never goes negative.
+        if (ascending ? start > end : start < end) {
+            result = ListVector::addList(&resultVector, 0);
+            return;
+        }
+        // start, start + step, start + 2step, ..., end: numSteps + 1 elements.
+        const auto span = ascending ? distance(start, end) : distance(end, start);
+        const auto stepSize = ascending ? distance(zero, step) : distance(step, zero);
+        const auto numSteps = span / stepSize;
+        // list_entry_t keeps its size in 32 bits: validate the element count before anything is
+        // allocated or written.
+        constexpr uint64_t maxNumSteps = std::numeric_limits<list_size_t>::max() - 1;
+        bool tooLong = false;
+        uint64_t size = 0;
+        if constexpr (std::is_same_v<std::remove_cvref_t<decltype(numSteps)>, uint128_t>) {
+            tooLong = numSteps > uint128_t(maxNumSteps);
+            size = tooLong ? 0 : static_cast<uint64_t>(numSteps) + 1;
+        } else {
+            tooLong = static_cast<uint64_t>(numSteps) > maxNumSteps;
+            size = static_cast<uint64_t>(numSteps) + 1;
+        }
+        if (tooLong) {
+            throw OverflowException(
+                std::format("The result of range() exceeds the maximum list length of {} elements.",
+                    std::numeric_limits<list_size_t>::max()));
+        }
 
-        // start, start + step, start + 2step, ..., end
-        T number = start;
-        auto size = ((end - start) * 1.0 / step);
-        size < 0 ? size = 0 : size = (int64_t)(size + 1);
-
-        result = ListVector::addList(&resultVector, (int64_t)size);
+        result = ListVector::addList(&resultVector, size);
         auto resultDataVector = ListVector::getDataVector(&resultVector);
-        for (auto i = 0u; i < (int64_t)size; i++) {
+        T number = start;
+        for (uint64_t i = 0; i < size; i++) {
+            // Step only between elements: one step past end can overflow T.
+            if (i > 0) {
+                number += step;
+            }
             resultDataVector->setValue(result.offset + i, number);
-            number += step;
         }
     }
 };

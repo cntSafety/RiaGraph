@@ -25,11 +25,10 @@ public:
     // The checkpoint that queued these frees succeeded. `next` is the deferral of the group
     // it wrote, which can still share pages with the one the scans pinned (unchanged columns
     // are not rewritten). Holding it keeps later checkpoints deferring those pages for as
-    // long as a scan holds this one.
-    void commit(std::shared_ptr<PageReclaimDeferral> next) {
-        committed = true;
-        successor = std::move(next);
-    }
+    // long as a scan holds this one. The image that checkpoint writes no longer refers to the
+    // queued pages, so from here on they are held free in every image (see
+    // PageAllocator::holdFreedPageRange) until the destructor releases them.
+    void commit(std::shared_ptr<PageReclaimDeferral> next);
 
     ~PageReclaimDeferral();
 

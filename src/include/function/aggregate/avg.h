@@ -11,7 +11,7 @@ namespace function {
 
 template<typename T>
 struct AvgState : public AggregateStateWithNull {
-    uint32_t getStateSize() const override { return sizeof(*this); }
+    uint32_t getStateSize() const override { return getSizeOf(*this); }
     void writeToVector(common::ValueVector* outputVector, uint64_t pos) override {
         outputVector->setValue(pos, avg);
     }

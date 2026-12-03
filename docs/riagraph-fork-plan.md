@@ -592,7 +592,7 @@ Without that log, the next person cannot tell what has already been taken.
 |---|---|---|
 | O1 | Brand assets | `logo/lbug-logo.png` is a ladybug. RiaGraph needs its own logo, and the README image links need a host. |
 | O2 | Domain | No `riagraph.*` domain exists. All `ladybugdb.com` links become GitHub URLs or are dropped (§12). Revisit if a domain is acquired. |
-| O3 | Public registry names | D4 defers PyPI / npm / crates.io / Maven Central. `riagraph`, `@riagraph`, `riag` and `com.riagraph` have **not** been checked for availability, and Maven Central requires proving ownership of `riagraph.*` or using `io.github.cntsafety`. |
+| O3 | Public registry names | D4 deferred PyPI / npm / crates.io / Maven Central. PyPI is no longer open: the project `riagraph` was registered on 2026-11-20 and every stable release is uploaded to it by `publish-pypi.yml` (RiaGraphDev#258). `@riagraph`, `riag` (crates.io) and `com.riagraph` have **not** been checked for availability, and Maven Central requires proving ownership of `riagraph.*` or using `io.github.cntsafety`. |
 | O4 | Extension version line | `RIAG_EXTENSION_VERSION` stays `0.20.0` until the first RiaGraph extension build (§6.3). |
 | O5 | Inherited CI infrastructure | Every `RIAG-TODO(infra)` marker from Phase 7, tracked in `docs/riagraph-open-infra.md`. |
 | O6 | `cntSafety` capitalisation | Repo URLs use `cntSafety`; GitHub is case-insensitive but Pages URLs are lowercase (`cntsafety.github.io`). Both spellings in this document are deliberate. |

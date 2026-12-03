@@ -20,16 +20,19 @@ using namespace riag::binder;
 namespace riag {
 namespace function {
 
+// Casts the entries of a child vector of a nested cast at the positions resolveNestedVector
+// selected in operandSelVector, which writes each result at the position of its operand.
 struct CastChildFunctionExecutor {
     template<typename OPERAND_TYPE, typename RESULT_TYPE, typename FUNC, typename OP_WRAPPER>
-    static void executeSwitch(common::ValueVector& operand, common::SelectionVector*,
-        common::ValueVector& result, common::SelectionVector*, void* dataPtr) {
-        auto& bindData = *reinterpret_cast<CastFunctionBindData*>(dataPtr);
-        for (auto i = 0u; i < bindData.numOfEntries; i++) {
-            result.setNull(i, operand.isNull(i));
-            if (!result.isNull(i)) {
+    static void executeSwitch(common::ValueVector& operand,
+        common::SelectionVector* operandSelVector, common::ValueVector& result,
+        common::SelectionVector*, void* dataPtr) {
+        for (auto i = 0u; i < operandSelVector->getSelSize(); i++) {
+            auto pos = (*operandSelVector)[i];
+            result.setNull(pos, operand.isNull(pos));
+            if (!result.isNull(pos)) {
                 OP_WRAPPER::template operation<OPERAND_TYPE, RESULT_TYPE, FUNC>((void*)(&operand),
-                    i, (void*)(&result), i, dataPtr);
+                    pos, (void*)(&result), pos, dataPtr);
             }
         }
     }
@@ -60,22 +63,84 @@ static std::vector<struct_field_idx_t> getStructCastFieldMap(const LogicalType& 
     return fieldMap;
 }
 
+// Copies the entry and the null bit at pos of a nested vector. Its children are cast separately.
+static void copyNestedEntry(ValueVector& inputVector, ValueVector& resultVector, sel_t pos) {
+    resultVector.setNull(pos, inputVector.isNull(pos));
+    const auto numBytesPerValue = resultVector.getNumBytesPerValue();
+    memcpy(resultVector.getData() + pos * numBytesPerValue,
+        inputVector.getData() + pos * numBytesPerValue, numBytesPerValue);
+}
+
+// The positions in sel whose entry is not NULL: the positions the fields of a STRUCT or a UNION are
+// cast at.
+static std::unique_ptr<SelectionVector> getNonNullSelection(ValueVector& vector,
+    const SelectionVector& sel) {
+    auto result = std::make_unique<SelectionVector>(sel.getSelSize());
+    auto buffer = result->getMutableBuffer();
+    sel_t size = 0;
+    for (auto i = 0u; i < sel.getSelSize(); i++) {
+        if (!vector.isNull(sel[i])) {
+            buffer[size++] = sel[i];
+        }
+    }
+    result->setToFiltered(size);
+    return result;
+}
+
+// The positions in the data vector of the children of the non-NULL lists at the positions in sel.
+static std::unique_ptr<SelectionVector> getListChildSelection(ValueVector& listVector,
+    const SelectionVector& sel) {
+    sel_t numChildren = 0;
+    for (auto i = 0u; i < sel.getSelSize(); i++) {
+        if (!listVector.isNull(sel[i])) {
+            numChildren += listVector.getValue<list_entry_t>(sel[i]).size;
+        }
+    }
+    auto result = std::make_unique<SelectionVector>(numChildren);
+    auto buffer = result->getMutableBuffer();
+    sel_t size = 0;
+    for (auto i = 0u; i < sel.getSelSize(); i++) {
+        if (listVector.isNull(sel[i])) {
+            continue;
+        }
+        const auto& entry = listVector.getValue<list_entry_t>(sel[i]);
+        for (auto j = 0u; j < entry.size; j++) {
+            buffer[size++] = entry.offset + j;
+        }
+    }
+    result->setToFiltered(size);
+    return result;
+}
+
+static void castUnionToUnion(const std::shared_ptr<ValueVector>& inputVector,
+    const LogicalType& inputType, ValueVector* resultVector, SelectionVector* sel,
+    CastFunctionBindData* dataPtr);
+
+// Casts the entries of inputVector at the positions in sel into resultVector. At the top, sel is
+// the selection of the rows; below a LIST or an ARRAY it holds the children of the selected lists,
+// and below a STRUCT or a UNION its selected non-NULL entries. An entry of a row a filter removed
+// is never cast, so a value there cannot make the cast fail (cntSafety/RiaGraph#214). Results at
+// the other positions are not written, as by any other function, and nothing reads them.
 static void resolveNestedVector(std::shared_ptr<ValueVector> inputVector, ValueVector* resultVector,
-    uint64_t numOfEntries, CastFunctionBindData* dataPtr) {
+    SelectionVector* sel, CastFunctionBindData* dataPtr) {
     const auto* inputType = &inputVector->dataType;
     const auto* resultType = &resultVector->dataType;
+    // Owns the selection of the children below a LIST or an ARRAY.
+    std::unique_ptr<SelectionVector> childSel;
     while (true) {
         if ((inputType->getPhysicalType() == PhysicalTypeID::LIST ||
                 inputType->getPhysicalType() == PhysicalTypeID::ARRAY) &&
             (resultType->getPhysicalType() == PhysicalTypeID::LIST ||
                 resultType->getPhysicalType() == PhysicalTypeID::ARRAY)) {
-            // copy data and nullmask from input
-            memcpy(resultVector->getData(), inputVector->getData(),
-                numOfEntries * resultVector->getNumBytesPerValue());
-            resultVector->setNullFromBits(inputVector->getNullMask().getData(), 0, 0, numOfEntries);
-
-            numOfEntries = ListVector::getDataVectorSize(inputVector.get());
-            ListVector::resizeDataVector(resultVector, numOfEntries);
+            for (auto i = 0u; i < sel->getSelSize(); i++) {
+                copyNestedEntry(*inputVector, *resultVector, (*sel)[i]);
+            }
+            // sel may be the current childSel: build the next one before replacing it.
+            auto dataSel = getListChildSelection(*inputVector, *sel);
+            childSel = std::move(dataSel);
+            sel = childSel.get();
+            ListVector::resizeDataVector(resultVector,
+                ListVector::getDataVectorSize(inputVector.get()));
 
             inputVector = ListVector::getSharedDataVector(inputVector.get());
             resultVector = ListVector::getDataVector(resultVector);
@@ -89,10 +154,10 @@ static void resolveNestedVector(std::shared_ptr<ValueVector> inputVector, ValueV
             // anywhere and is an error, so values never end up under another key
             // (cntSafety/RiaGraph#193).
             const auto fieldMap = getStructCastFieldMap(*inputType, *resultType);
-            // copy data and nullmask from input
-            memcpy(resultVector->getData(), inputVector->getData(),
-                numOfEntries * resultVector->getNumBytesPerValue());
-            resultVector->setNullFromBits(inputVector->getNullMask().getData(), 0, 0, numOfEntries);
+            for (auto i = 0u; i < sel->getSelSize(); i++) {
+                copyNestedEntry(*inputVector, *resultVector, (*sel)[i]);
+            }
+            auto fieldSel = getNonNullSelection(*inputVector, *sel);
             auto inputFieldVectors = StructVector::getFieldVectors(inputVector.get());
             auto resultFieldVectors = StructVector::getFieldVectors(resultVector);
             for (auto i = 0u; i < resultFieldVectors.size(); i++) {
@@ -101,77 +166,25 @@ static void resolveNestedVector(std::shared_ptr<ValueVector> inputVector, ValueV
                     continue;
                 }
                 resolveNestedVector(inputFieldVectors[fieldMap[i]], resultFieldVectors[i].get(),
-                    numOfEntries, dataPtr);
+                    fieldSel.get(), dataPtr);
             }
             return;
         } else if (CastArrayHelper::isUnionSpecialCast(*inputType, *resultType)) {
-            // Check if struct type can be cast
-            auto errorMsg = std::format("Unsupported casting function from {} to {}.",
-                inputType->toString(), resultType->toString());
-            // Check if two structs have the same number of fields
-            if (StructType::getNumFields(*inputType) != StructType::getNumFields(*resultType)) {
-                throw ConversionException{errorMsg};
-            }
-
-            // Check if two structs have the same field names
-            auto inputTypeNames = StructType::getFieldNames(*inputType);
-            auto resultTypeNames = StructType::getFieldNames(*resultType);
-
-            for (auto i = 0u; i < inputTypeNames.size(); i++) {
-                if (StringUtils::caseInsensitiveEquals(inputTypeNames[i], resultTypeNames[i])) {
-                    continue;
-                }
-                throw ConversionException{errorMsg};
-            }
-
-            // copy data and nullmask from input
-            memcpy(resultVector->getData(), inputVector->getData(),
-                numOfEntries * resultVector->getNumBytesPerValue());
-            resultVector->setNullFromBits(inputVector->getNullMask().getData(), 0, 0, numOfEntries);
-
-            auto inputFieldVectors = StructVector::getFieldVectors(inputVector.get());
-            auto resultFieldVectors = StructVector::getFieldVectors(resultVector);
-            for (auto i = 0u; i < inputFieldVectors.size(); i++) {
-                resolveNestedVector(inputFieldVectors[i], resultFieldVectors[i].get(), numOfEntries,
-                    dataPtr);
-            }
+            // The STRUCT holds a UNION read back from a file: cast it like that UNION
+            // (cntSafety/RiaGraph#335).
+            castUnionToUnion(inputVector,
+                CastArrayHelper::getUnionSpecialCastSourceType(*inputType), resultVector, sel,
+                dataPtr);
             return;
         } else if (resultType->getLogicalTypeID() == LogicalTypeID::UNION) {
             if (inputType->getLogicalTypeID() == LogicalTypeID::UNION) {
-                auto numFieldsSrc = UnionType::getNumFields(*inputType);
-                std::vector<union_field_idx_t> tagMap(numFieldsSrc);
-                for (auto i = 0u; i < numFieldsSrc; ++i) {
-                    const auto& fieldName = UnionType::getFieldName(*inputType, i);
-                    if (!UnionType::hasField(*resultType, fieldName)) {
-                        throw ConversionException{std::format(
-                            "Cannot cast from {} to {}, target type is missing field '{}'.",
-                            inputType->toString(), resultType->toString(), fieldName)};
-                    }
-                    const auto& fieldTypeSrc = UnionType::getFieldType(*inputType, i);
-                    const auto& fieldTypeDst = UnionType::getFieldType(*resultType, fieldName);
-                    if (!CastFunction::hasImplicitCast(fieldTypeSrc, fieldTypeDst)) {
-                        throw ConversionException{
-                            std::format("Unsupported casting function from {} to {}.",
-                                fieldTypeSrc.toString(), fieldTypeDst.toString())};
-                    }
-                    auto dstTag = UnionType::getFieldIdx(*resultType, fieldName);
-                    tagMap[i] = dstTag;
-                    auto srcValVector = UnionVector::getSharedValVector(inputVector.get(), i);
-                    auto resValVector = UnionVector::getValVector(resultVector, dstTag);
-                    resolveNestedVector(srcValVector, resValVector, numOfEntries, dataPtr);
-                }
-                auto srcTagVector = UnionVector::getTagVector(inputVector.get());
-                auto resTagVector = UnionVector::getTagVector(resultVector);
-                for (auto i = 0u; i < numOfEntries; ++i) {
-                    auto srcTag = srcTagVector->getValue<union_field_idx_t>(i);
-                    resTagVector->setValue(i, tagMap[srcTag]);
-                }
+                castUnionToUnion(inputVector, *inputType, resultVector, sel, dataPtr);
                 return;
             } else {
                 auto minCostTag = findUnionMinCostTag(*inputType, *resultType);
                 auto tagVector = UnionVector::getTagVector(resultVector);
-                for (auto i = 0u; i < numOfEntries; ++i) {
-                    tagVector->setValue(i, minCostTag);
+                for (auto i = 0u; i < sel->getSelSize(); ++i) {
+                    tagVector->setValue((*sel)[i], minCostTag);
                 }
                 resultVector = UnionVector::getValVector(resultVector, minCostTag);
                 resultType = &UnionType::getFieldType(*resultType, minCostTag);
@@ -189,13 +202,62 @@ static void resolveNestedVector(std::shared_ptr<ValueVector> inputVector, ValueV
             *resultType)
                         ->execFunc;
         std::vector<std::shared_ptr<ValueVector>> childParams{inputVector};
-        dataPtr->numOfEntries = numOfEntries;
-        func(childParams, SelectionVector::fromValueVectors(childParams), *resultVector,
-            resultVector->getSelVectorPtr(), (void*)dataPtr);
+        func(childParams, std::vector<SelectionVector*>{sel}, *resultVector, sel, (void*)dataPtr);
     } else {
-        for (auto i = 0u; i < numOfEntries; i++) {
-            resultVector->copyFromVectorData(i, inputVector.get(), i);
+        for (auto i = 0u; i < sel->getSelSize(); i++) {
+            resultVector->copyFromVectorData((*sel)[i], inputVector.get(), (*sel)[i]);
         }
+    }
+}
+
+// Casts the UNION values of inputVector, whose type is inputType, to the UNION type of
+// resultVector. inputVector is a UNION vector, or the STRUCT vector that holds a UNION read back
+// from a file, which has the same layout: the tag field, then the members. Every member must have a
+// target member (see CastArrayHelper::getUnionCastTagMap), so that no value of the source type is
+// lost or moved to another member.
+static void castUnionToUnion(const std::shared_ptr<ValueVector>& inputVector,
+    const LogicalType& inputType, ValueVector* resultVector, SelectionVector* sel,
+    CastFunctionBindData* dataPtr) {
+    const auto& resultType = resultVector->dataType;
+    for (auto i = 0u; i < sel->getSelSize(); i++) {
+        resultVector->setNull((*sel)[i], inputVector->isNull((*sel)[i]));
+    }
+    auto valSel = getNonNullSelection(*inputVector, *sel);
+    auto numFieldsSrc = UnionType::getNumFields(inputType);
+    auto tagMap = CastArrayHelper::getUnionCastTagMap(inputType, resultType);
+    for (auto i = 0u; i < numFieldsSrc; ++i) {
+        if (tagMap[i] == INVALID_STRUCT_FIELD_IDX) {
+            throw ConversionException{
+                std::format("Cannot cast from {} to {}, target type is missing field '{}'.",
+                    inputType.toString(), resultType.toString(),
+                    UnionType::getFieldName(inputType, i))};
+        }
+        const auto& fieldTypeSrc = UnionType::getFieldType(inputType, i);
+        const auto& fieldTypeDst = UnionType::getFieldType(resultType, tagMap[i]);
+        if (!CastFunction::hasImplicitCast(fieldTypeSrc, fieldTypeDst)) {
+            throw ConversionException{std::format("Unsupported casting function from {} to {}.",
+                fieldTypeSrc.toString(), fieldTypeDst.toString())};
+        }
+        auto srcValVector =
+            StructVector::getFieldVector(inputVector.get(), UnionType::getInternalFieldIdx(i));
+        auto resValVector = UnionVector::getValVector(resultVector, tagMap[i]);
+        resolveNestedVector(srcValVector, resValVector, valSel.get(), dataPtr);
+    }
+    auto srcTagVector = StructVector::getFieldVector(inputVector.get(), UnionType::TAG_FIELD_IDX);
+    auto resTagVector = UnionVector::getTagVector(resultVector);
+    for (auto i = 0u; i < valSel->getSelSize(); ++i) {
+        auto pos = (*valSel)[i];
+        // A tag comes from a file, which may hold any value.
+        if (srcTagVector->isNull(pos) ||
+            srcTagVector->getValue<union_field_idx_t>(pos) >= numFieldsSrc) {
+            throw ConversionException{
+                std::format("Cannot cast to {}: invalid UNION tag {}.", resultType.toString(),
+                    srcTagVector->isNull(pos) ?
+                        "NULL" :
+                        std::to_string(srcTagVector->getValue<union_field_idx_t>(pos)))};
+        }
+        resTagVector->setValue(pos, tagMap[srcTagVector->getValue<union_field_idx_t>(pos)]);
+        resTagVector->setNull(pos, false);
     }
 }
 
@@ -206,7 +268,7 @@ static void nestedTypesCastExecFunction(
     DASSERT(params.size() == 1);
     result.resetAuxiliaryBuffer();
     const auto& inputVector = params[0];
-    const auto* inputVectorSelVector = paramSelVectors[0];
+    auto* inputVectorSelVector = paramSelVectors[0];
 
     // check if all selected list entries have the required fixed list size
     if (CastArrayHelper::containsListToArray(inputVector->dataType, result.dataType)) {
@@ -216,10 +278,8 @@ static void nestedTypesCastExecFunction(
         }
     };
 
-    auto& selVector = *inputVectorSelVector;
     auto bindData = CastFunctionBindData(result.dataType.copy());
-    bindData.numOfEntries = selVector[selVector.getSelSize() - 1] + 1;
-    resolveNestedVector(inputVector, &result, bindData.numOfEntries, &bindData);
+    resolveNestedVector(inputVector, &result, inputVectorSelVector, &bindData);
     if (inputVector->state->isFlat()) {
         resultSelVector->setToFiltered();
         (*resultSelVector)[0] = (*inputVectorSelVector)[0];
@@ -253,10 +313,13 @@ static bool hasImplicitCastListToArray(const LogicalType& srcType, const Logical
 // the target and cast implicitly to the target field's type. Target-only fields become NULL.
 static bool hasImplicitCastStruct(const LogicalType& srcType, const LogicalType& dstType) {
     for (const auto& srcField : StructType::getFields(srcType)) {
-        if (!StructType::hasField(dstType, srcField.getName())) {
+        // StructField::getName() returns by value. Name the key so the reference below is not
+        // bound to a call that took a temporary (GCC -Wdangling-reference, an error with WERROR).
+        const auto fieldName = srcField.getName();
+        if (!StructType::hasField(dstType, fieldName)) {
             return false;
         }
-        const auto& dstFieldType = StructType::getFieldType(dstType, srcField.getName());
+        const auto& dstFieldType = StructType::getFieldType(dstType, fieldName);
         if (srcField.getType() != dstFieldType &&
             !CastFunction::hasImplicitCast(srcField.getType(), dstFieldType)) {
             return false;

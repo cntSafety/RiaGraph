@@ -73,8 +73,11 @@ public:
 
     void init(storage::MemoryManager* memoryManager, uint64_t skipNumber, uint64_t limitNumber);
 
+    // unflatPayloadStates: the states of the payload groups that are unflat while the keys are
+    // flat. Such a chunk is one key value and the cross product of those groups in output rows.
     void append(const std::vector<common::ValueVector*>& keyVectors,
-        const std::vector<common::ValueVector*>& payloadVectors);
+        const std::vector<common::ValueVector*>& payloadVectors,
+        const std::vector<common::DataChunkState*>& unflatPayloadStates = {});
 
     void reduce();
 
@@ -89,6 +92,10 @@ public:
 
 private:
     void initVectors();
+
+    void appendPayloadRows(const std::vector<common::ValueVector*>& keyVectors,
+        const std::vector<common::ValueVector*>& payloadVectors,
+        const std::vector<common::DataChunkState*>& unflatPayloadStates);
 
     template<typename FUNC>
     void getSelectComparisonFunction(common::PhysicalTypeID typeID,
@@ -128,6 +135,15 @@ private:
     std::vector<common::ValueVector*> keyVecsToScan;
     std::vector<common::ValueVector*> lastPayloadVecsToScan;
     std::vector<common::ValueVector*> lastKeyVecsToScan;
+
+    // compareFlatKeys: the selection vector the comparison functions ask for and a flat
+    // comparison does not use.
+    std::shared_ptr<common::SelectionVector> flatCompareSelVector;
+    // appendPayloadRows, per unflat payload group: the group's own selection vector, the
+    // one-position selection vector standing in for it, and the position reached in it.
+    std::vector<std::shared_ptr<common::SelectionVector>> payloadSelVectors;
+    std::vector<std::shared_ptr<common::SelectionVector>> payloadRowSelVectors;
+    std::vector<common::sel_t> payloadRowCursors;
 };
 
 class TopKLocalState {
@@ -136,7 +152,8 @@ public:
         ResultSet& resultSet, uint64_t skipNumber, uint64_t limitNumber);
 
     void append(const std::vector<common::ValueVector*>& keyVectors,
-        const std::vector<common::ValueVector*>& payloadVectors);
+        const std::vector<common::ValueVector*>& payloadVectors,
+        const std::vector<common::DataChunkState*>& unflatPayloadStates);
 
     // NOLINTNEXTLINE(readability-make-member-function-const): Semantically non-const.
     inline void finalize() { buffer->finalize(); }
@@ -171,10 +188,12 @@ class TopK final : public Sink {
 
 public:
     TopK(OrderByDataInfo info, std::shared_ptr<TopKSharedState> sharedState, uint64_t skipNumber,
-        uint64_t limitNumber, std::unique_ptr<PhysicalOperator> child, uint32_t id,
+        uint64_t limitNumber, std::vector<data_chunk_pos_t> unflatPayloadChunksPos,
+        std::unique_ptr<PhysicalOperator> child, uint32_t id,
         std::unique_ptr<OPPrintInfo> printInfo)
         : Sink{type_, std::move(child), id, std::move(printInfo)}, info(std::move(info)),
-          sharedState{std::move(sharedState)}, skipNumber{skipNumber}, limitNumber{limitNumber} {}
+          sharedState{std::move(sharedState)}, skipNumber{skipNumber}, limitNumber{limitNumber},
+          unflatPayloadChunksPos{std::move(unflatPayloadChunksPos)} {}
 
     void initLocalStateInternal(ResultSet* resultSet, ExecutionContext* context) override;
 
@@ -192,7 +211,7 @@ public:
 
     std::unique_ptr<PhysicalOperator> copy() override {
         return std::make_unique<TopK>(info.copy(), sharedState, skipNumber, limitNumber,
-            children[0]->copy(), id, printInfo->copy());
+            unflatPayloadChunksPos, children[0]->copy(), id, printInfo->copy());
     }
 
 private:
@@ -203,6 +222,9 @@ private:
     uint64_t limitNumber;
     std::vector<common::ValueVector*> orderByVectors;
     std::vector<common::ValueVector*> payloadVectors;
+    // The payload groups that reach this operator unflat while the keys are flat.
+    std::vector<data_chunk_pos_t> unflatPayloadChunksPos;
+    std::vector<common::DataChunkState*> unflatPayloadStates;
 };
 
 } // namespace processor

@@ -1,5 +1,6 @@
 #include "storage/table/update_info.h"
 
+#include <algorithm>
 #include <bitset>
 #include <unordered_set>
 
@@ -226,6 +227,31 @@ bool UpdateInfo::hasUpdates(const Transaction* transaction, row_idx_t startRow,
     return hasUpdates;
 }
 
+bool UpdateInfo::hasConflictingUpdate(const Transaction* transaction, idx_t vectorIdx,
+    sel_t rowIdxInVector) const {
+    const UpdateNode* header = nullptr;
+    {
+        std::shared_lock lock{mtx};
+        if (vectorIdx >= updates.size() || !updates[vectorIdx]) {
+            return false;
+        }
+        header = updates[vectorIdx].get();
+    }
+    std::shared_lock chainLock{header->mtx};
+    for (auto* current = header->info.get(); current; current = current->getPrev()) {
+        if (current->version == transaction->getID() ||
+            current->version <= transaction->getStartTS()) {
+            continue;
+        }
+        for (auto i = 0u; i < current->numRowsUpdated; i++) {
+            if (current->rowsInVector[i] == rowIdxInVector) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 UpdateNode& UpdateInfo::getUpdateNode(idx_t vectorIdx) {
     std::shared_lock lock{mtx};
     if (vectorIdx >= updates.size()) {
@@ -319,15 +345,13 @@ std::vector<VectorRetentionPlan> UpdateInfo::planRetention(transaction_t horizon
                     plan.keptRows.set(current->rowsInVector[i]);
                 }
             } else {
-                if (plan.newestBelow == nullptr) {
-                    plan.newestBelow = current;
-                }
+                plan.below.push_back(current);
                 for (auto i = 0u; i < current->numRowsUpdated; i++) {
                     plan.belowRows.set(current->rowsInVector[i]);
                 }
             }
         }
-        if (plan.hasKept() || plan.newestBelow != nullptr) {
+        if (plan.hasKept() || !plan.below.empty()) {
             plans.push_back(std::move(plan));
         }
     }
@@ -352,8 +376,8 @@ void UpdateInfo::dropUnretainedNodes(const std::vector<VectorRetentionPlan>& pla
         }
         auto& node = updates[plan.vectorIdx];
         std::unordered_set<VectorUpdateInfo*> keepSet(plan.kept.begin(), plan.kept.end());
-        if (plan.hasKept() && plan.newestBelow != nullptr) {
-            keepSet.insert(plan.newestBelow);
+        if (plan.hasKept()) {
+            keepSet.insert(plan.below.begin(), plan.below.end());
         }
         // Dismantle newest-first, then relink the survivors preserving chain order.
         std::unique_lock chainLock{node->mtx};
@@ -383,7 +407,12 @@ void UpdateInfo::dropUnretainedNodes(const std::vector<VectorRetentionPlan>& pla
         cursor->setPrev(nullptr);
     }
     if (exclusive) {
-        std::erase_if(updates, [](const auto& node) { return !node || node->info == nullptr; });
+        // A chain's position in `updates` is the index of the vector it updates, so only the
+        // empty shells at the end may go. Erasing one in front of a kept chain would move that
+        // chain, and every update in it, to the rows of an earlier vector.
+        while (!updates.empty() && (!updates.back() || updates.back()->info == nullptr)) {
+            updates.pop_back();
+        }
     }
 }
 
@@ -405,13 +434,18 @@ void relinkChainNewestFirst(UpdateNode& header,
     }
     cursor->setPrev(nullptr);
 }
-} // namespace
 
-VectorUpdateInfo& UpdateInfo::insertRetainedBaseNode(MemoryManager& memoryManager,
-    LogicalType dataType, idx_t vectorIdx, transaction_t horizon) {
-    auto& header = getOrCreateUpdateNode(vectorIdx);
-    std::unique_lock chainLock{header.mtx};
-    // Dismantle newest-first.
+// Links `node` into the chain at the position its version gives it, newest first. A parked
+// reader and the next checkpoint both take the first visible node that holds a row, so a
+// node must never sit above a newer one: that would hide the newer value from every later
+// transaction and let the next checkpoint persist the older one. The whole chain is ordered
+// rather than only the new node placed, because with multi-writes two transactions that
+// update different rows of one vector may commit in the opposite order to the one they
+// linked their nodes in. Nodes that hold the same row are always in commit order already
+// (the second writer must begin after the first committed), so ordering by version never
+// reorders two values of one row.
+VectorUpdateInfo& spliceInVersionOrder(UpdateNode& header, std::unique_ptr<VectorUpdateInfo> node) {
+    auto* result = node.get();
     std::vector<std::unique_ptr<VectorUpdateInfo>> nodes;
     auto head = std::move(header.info);
     while (head) {
@@ -419,34 +453,27 @@ VectorUpdateInfo& UpdateInfo::insertRetainedBaseNode(MemoryManager& memoryManage
         nodes.push_back(std::move(head));
         head = std::move(prev);
     }
-    for (const auto& node : nodes) {
-        if (node->version == horizon) {
-            relinkChainNewestFirst(header, nodes);
-            auto* cursor = header.info.get();
-            while (cursor->version != horizon) {
-                cursor = cursor->getPrev();
-            }
-            return *cursor;
-        }
-    }
-    // Splice the new node directly above the newest node older than the horizon (chain
-    // order is newest-first, so everything at/after the horizon precedes it).
-    auto inserted = std::make_unique<VectorUpdateInfo>(memoryManager, horizon, std::move(dataType));
-    auto* result = inserted.get();
-    std::vector<std::unique_ptr<VectorUpdateInfo>> relinked;
-    bool placed = false;
-    for (auto& node : nodes) {
-        if (!placed && node->version < horizon) {
-            relinked.push_back(std::move(inserted));
-            placed = true;
-        }
-        relinked.push_back(std::move(node));
-    }
-    if (!placed) {
-        relinked.push_back(std::move(inserted));
-    }
-    relinkChainNewestFirst(header, relinked);
+    nodes.push_back(std::move(node));
+    std::stable_sort(nodes.begin(), nodes.end(),
+        [](const auto& a, const auto& b) { return a->version > b->version; });
+    relinkChainNewestFirst(header, nodes);
     return *result;
+}
+} // namespace
+
+VectorUpdateInfo& UpdateInfo::insertRetainedBaseNode(MemoryManager& memoryManager,
+    LogicalType dataType, idx_t vectorIdx, transaction_t horizon) {
+    auto& header = getOrCreateUpdateNode(vectorIdx);
+    std::unique_lock chainLock{header.mtx};
+    for (auto* current = header.info.get(); current != nullptr; current = current->getPrev()) {
+        if (current->version == horizon) {
+            return *current;
+        }
+    }
+    // Below every node at or after the horizon and above every older one, so newer kept
+    // nodes keep shadowing it.
+    return spliceInVersionOrder(header,
+        std::make_unique<VectorUpdateInfo>(memoryManager, horizon, std::move(dataType)));
 }
 
 bool UpdateInfo::stageRetainedRow(MemoryManager& memoryManager, LogicalType dataType,
@@ -462,17 +489,12 @@ bool UpdateInfo::stageRetainedRow(MemoryManager& memoryManager, LogicalType data
         }
     }
     if (node == nullptr) {
-        // Prepended as newest: callers stage oldest-first (below-horizon node, then the
-        // horizon base, then kept nodes oldest-first), so chain order is preserved.
-        auto newInfo =
-            std::make_unique<VectorUpdateInfo>(memoryManager, version, std::move(dataType));
-        node = newInfo.get();
-        auto currentInfo = std::move(header.info);
-        if (currentInfo) {
-            currentInfo->setNext(node);
-        }
-        newInfo->setPrev(std::move(currentInfo));
-        header.info = std::move(newInfo);
+        // Never prepended: the target chain may already hold newer nodes, from the
+        // persistent part of the group or from an earlier source vector that maps to the
+        // same target vector. A below-horizon node prepended over them would shadow the
+        // committed updates above it.
+        node = &spliceInVersionOrder(header,
+            std::make_unique<VectorUpdateInfo>(memoryManager, version, std::move(dataType)));
     }
     for (auto i = 0u; i < node->numRowsUpdated; i++) {
         if (node->rowsInVector[i] == rowInVector) {

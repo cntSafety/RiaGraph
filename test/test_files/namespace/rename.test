@@ -113,21 +113,20 @@ Catalog exception: Namespace team_b already exists.
 -STATEMENT ALTER NAMESPACE team_a RENAME TO team_a
 ---- error
 Catalog exception: Namespace team_a already exists.
--STATEMENT ALTER NAMESPACE team_a RENAME TO TEAM_A
+# Names are case-sensitive (#324): TEAM_A is not team_a.
+-STATEMENT ALTER NAMESPACE TEAM_A RENAME TO team_c
 ---- error
-Catalog exception: Namespace TEAM_A already exists.
+Catalog exception: Namespace TEAM_A does not exist.
+# Only the keyword GLOBAL, in any casing, is the implicit namespace; quoted it is a name.
 -STATEMENT ALTER NAMESPACE GLOBAL RENAME TO team_c
 ---- error
-Catalog exception: GLOBAL is the implicit namespace and cannot be used as a named namespace.
--STATEMENT ALTER NAMESPACE `global` RENAME TO team_c
----- error
-Catalog exception: GLOBAL is the implicit namespace and cannot be used as a named namespace.
+Binder exception: GLOBAL is the implicit namespace and cannot be used as a named namespace.
 -STATEMENT ALTER NAMESPACE team_a RENAME TO Global
 ---- error
-Catalog exception: GLOBAL is the implicit namespace and cannot be used as a named namespace.
--STATEMENT ALTER NAMESPACE team_a RENAME TO `GLOBAL`
+Binder exception: GLOBAL is the implicit namespace and cannot be used as a named namespace.
+-STATEMENT ALTER NAMESPACE `global` RENAME TO team_c
 ---- error
-Catalog exception: GLOBAL is the implicit namespace and cannot be used as a named namespace.
+Catalog exception: Namespace global does not exist.
 -STATEMENT ALTER NAMESPACE IF EXISTS team_a RENAME TO team_c
 ---- error(regex)
 ^Parser exception: mismatched input 'EXISTS' expecting RENAME[\s\S]*

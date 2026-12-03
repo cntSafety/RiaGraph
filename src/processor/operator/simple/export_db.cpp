@@ -1,5 +1,6 @@
 #include "processor/operator/simple/export_db.h"
 
+#include <algorithm>
 #include <sstream>
 
 #include "catalog/catalog.h"
@@ -137,7 +138,12 @@ std::string getSchemaCypher(ClientContext* clientContext) {
     auto transaction = Transaction::Get(*clientContext);
     const auto* namespaces = catalog->getNamespaces();
     if (namespaces) {
-        for (const auto* entry : namespaces->getDefinitions(transaction)) {
+        // In ID order, so the import allocates the IDs in the order the namespaces were created
+        // and the schema text does not depend on the catalog's hash order.
+        auto definitions = namespaces->getDefinitions(transaction);
+        std::sort(definitions.begin(), definitions.end(),
+            [](const auto* a, const auto* b) { return a->getOID() < b->getOID(); });
+        for (const auto* entry : definitions) {
             ss << "CREATE NAMESPACE " << StringUtils::quoteIdentifier(entry->getName().substr(2))
                << ";\n";
         }

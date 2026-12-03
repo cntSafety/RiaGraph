@@ -1,0 +1,171 @@
+-DATASET CSV empty
+
+--
+
+# A predicate that reads an outer value makes that value a correlation key: the subquery is
+# planned once per distinct key and joined back on it. A NULL key is a binding like any
+# other, so it must find its own subquery rows (cntSafety/RiaGraph#236).
+-CASE OptionalMatchPredicateOnNullOuterValue
+-STATEMENT CREATE NODE TABLE V(id INT64, a INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE (:V {id: 0});
+---- ok
+-STATEMENT MATCH (n1:V) OPTIONAL MATCH (n2:V) WHERE n1.a IS NULL RETURN n1.id, n2.id;
+---- 1
+0|0
+-STATEMENT MATCH (n1:V) OPTIONAL MATCH (n2:V) WHERE coalesce(n1.a, -1) = -1 RETURN n1.id, n2.id;
+---- 1
+0|0
+-STATEMENT MATCH (n1:V) OPTIONAL MATCH (n2:V) WHERE n1.a IS NOT NULL RETURN n1.id, n2.id;
+---- 1
+0|
+-STATEMENT MATCH (n1:V), (n2:V) WHERE n1.a IS NULL RETURN n1.id, n2.id;
+---- 1
+0|0
+-STATEMENT MATCH (n1:V) WITH n1, n1.a AS x OPTIONAL MATCH (n2:V) WHERE x IS NULL RETURN n1.id, n2.id;
+---- 1
+0|0
+-STATEMENT MATCH (n1:V) OPTIONAL MATCH (n2:V) WHERE n2.id = n1.id AND n1.a IS NULL RETURN n1.id, n2.id;
+---- 1
+0|0
+-STATEMENT MATCH (n1:V) OPTIONAL MATCH (m:V {id: 9}) OPTIONAL MATCH (n2:V) WHERE m IS NULL RETURN n1.id, m.id, n2.id;
+---- 1
+0||0
+-STATEMENT MATCH (n1:V) RETURN n1.id, EXISTS { MATCH (n2:V) WHERE n1.a IS NULL };
+---- 1
+0|True
+-STATEMENT MATCH (n1:V) RETURN n1.id, COUNT { MATCH (n2:V) WHERE n1.a IS NULL };
+---- 1
+0|1
+
+-CASE OptionalMatchOrPredicateWithNullOuterOperand
+-STATEMENT CREATE NODE TABLE V(id INT64, a INT64, b INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE (:V {id: 0, b: 1}), (:V {id: 1, a: 0, b: 1});
+---- ok
+-STATEMENT MATCH (n1:V) OPTIONAL MATCH (n2:V) WHERE n1.a = 1 OR n2.b = 1 RETURN n1.id, n2.id;
+---- 4
+0|0
+0|1
+1|0
+1|1
+-STATEMENT MATCH (n1:V) OPTIONAL MATCH (n2:V) WHERE n2.b = 1 OR n1.a = 1 RETURN n1.id, n2.id;
+---- 4
+0|0
+0|1
+1|0
+1|1
+-STATEMENT MATCH (n1:V) OPTIONAL MATCH (n2:V) WHERE NOT (n1.a = 1) OR n2.b = 1 RETURN n1.id, n2.id;
+---- 4
+0|0
+0|1
+1|0
+1|1
+-STATEMENT MATCH (n1:V) OPTIONAL MATCH (n2:V) WHERE n1.a = 1 OR n2.id >= 0 RETURN n1.id, n2.id;
+---- 4
+0|0
+0|1
+1|0
+1|1
+-STATEMENT MATCH (n1:V) OPTIONAL MATCH (n2:V) WHERE coalesce(n1.a = 1, false) OR n2.b = 1 RETURN n1.id, n2.id;
+---- 4
+0|0
+0|1
+1|0
+1|1
+-STATEMENT MATCH (n1:V) OPTIONAL MATCH (n2:V) WHERE n1.a = 1 OR true RETURN n1.id, n2.id;
+---- 4
+0|0
+0|1
+1|0
+1|1
+-STATEMENT MATCH (n1:V) OPTIONAL MATCH (n2:V) WHERE n1.a = 1 AND n2.b = 1 RETURN n1.id, n2.id;
+---- 2
+0|
+1|
+-STATEMENT MATCH (n1:V) OPTIONAL MATCH (n2:V) WHERE n2.b = 1 RETURN n1.id, n2.id;
+---- 4
+0|0
+0|1
+1|0
+1|1
+-STATEMENT MATCH (n1:V) OPTIONAL MATCH (n2:V) WHERE n1.a IS NULL OR n2.id = 1 RETURN n1.id, n2.id;
+---- 3
+0|0
+0|1
+1|1
+-STATEMENT MATCH (n1:V), (n2:V) WHERE n1.a = 1 OR n2.b = 1 RETURN n1.id, n2.id;
+---- 4
+0|0
+0|1
+1|0
+1|1
+# Oracle: OPTIONAL MATCH keeps every row the plain MATCH finds.
+-STATEMENT MATCH (n1:V), (n2:V) WHERE n1.a = 1 OR n2.b = 1
+           WITH collect(n1.id * 1000 + n2.id) AS plain
+           MATCH (n1:V) OPTIONAL MATCH (n2:V) WHERE n1.a = 1 OR n2.b = 1
+           WITH plain, collect(n1.id * 1000 + coalesce(n2.id, -1)) AS opt
+           UNWIND plain AS x
+           RETURN count(*), sum(CASE WHEN x IN opt THEN 0 ELSE 1 END);
+---- 1
+4|0
+-STATEMENT MATCH (n:V) SET n.a = NULL;
+---- ok
+-STATEMENT MATCH (n1:V) OPTIONAL MATCH (n2:V) WHERE n1.a = 1 OR n2.b = 1 RETURN n1.id, n2.id;
+---- 4
+0|0
+0|1
+1|0
+1|1
+
+# More rows than one vector holds, NULLs spread over them: the result must not depend on
+# how rows fall into vectors or threads.
+-CASE OptionalMatchNullOuterOperandManyRows
+-STATEMENT CREATE NODE TABLE V(id INT64, a INT64, b INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT UNWIND range(0, 2099) AS i
+           CREATE (:V {id: i, a: CASE WHEN i % 5 = 0 THEN NULL ELSE i % 7 END,
+                              b: CASE WHEN i % 3 = 0 THEN NULL ELSE (i * 7) % 4 END});
+---- ok
+-STATEMENT MATCH (n1:V) OPTIONAL MATCH (n2:V {b: 3}) WHERE n1.a <= n1.b OR n2.b IS NOT NULL
+           RETURN count(*), count(n2), count(DISTINCT n1);
+---- 1
+735000|735000|2100
+-STATEMENT MATCH (n1:V), (n2:V {b: 3}) WHERE n1.a <= n1.b OR n2.b IS NOT NULL RETURN count(*);
+---- 1
+735000
+-STATEMENT MATCH (n1:V) OPTIONAL MATCH (n2:V {b: 3}) WHERE n1.a IS NULL RETURN count(*), count(n2);
+---- 1
+148680|147000
+-STATEMENT MATCH (n1:V), (n2:V {b: 3}) WHERE n1.a IS NULL RETURN count(*);
+---- 1
+147000
+-STATEMENT MATCH (n1:V) WHERE EXISTS { MATCH (n2:V {b: 3}) WHERE n1.a IS NULL } RETURN count(*);
+---- 1
+420
+-STATEMENT MATCH (n1:V) RETURN COUNT { MATCH (n2:V {b: 3}) WHERE n1.a IS NULL } AS c, count(*) ORDER BY c;
+---- 2
+0|1680
+350|420
+
+# Boundary: a join on an equality taken from the predicate (the unnested plan) still
+# matches NULL with nothing.
+-CASE OptionalMatchEqualityOnNullOuterValue
+-STATEMENT CREATE NODE TABLE V(id INT64, a INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE (:V {id: 0}), (:V {id: 1, a: 5});
+---- ok
+-STATEMENT MATCH (a:V) OPTIONAL MATCH (b:V) WHERE b.a = a.a RETURN a.id, b.id;
+---- 2
+0|
+1|1
+-STATEMENT MATCH (a:V) RETURN a.id, EXISTS { MATCH (b:V) WHERE b.a = a.a };
+---- 2
+0|False
+1|True
+-STATEMENT MATCH (a:V {id: 0}) WITH a.a AS x MERGE (b:V {id: coalesce(x, 1)}) RETURN b.id, b.a;
+---- 1
+1|5
+-STATEMENT MATCH (b:V) RETURN count(*);
+---- 1
+2

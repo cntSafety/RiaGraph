@@ -44,7 +44,7 @@ The dry run was textual only and was not compiled. Each task still needs a build
 | `4ba39f3a9` finalize rel checkpoint when no CSR region needs writing (#16, upstream #611) | `5f5c168fd` wraps `CSRNodeGroup::checkpoint` in a snapshot/rollback `try` | compatible, applies cleanly; ours now runs inside upstream's `try`. Keep ours. Run both `rel_checkpoint_test` (ours) and `CSRGroupReadsBackAfterFailedCSRHeaderCheckpoint` (upstream) |
 | `3616e405c` bounds-check group index (`ASSERT` in `group_collection.h`) | none | keep ours |
 
-**Open verification findings that upstream fixes** (see `FINDINGS_SUMMARY.md` in the verification repo):
+**Open sanitizer findings that upstream fixes:**
 
 | Finding | Upstream fix | Task |
 |---|---|---|
@@ -93,16 +93,14 @@ python scripts/riag-rename.py --check
   `0b4f086ad` (1), `2c51da1e1` (1), `2f956e750` (1), `ea9ef103c` (6), `d64ba0e86` (2), `2f892aced` (2).
 - Keep one RiaGraph commit per upstream commit (`git am` does that), so the log row maps 1:1. Keep
   upstream authorship and add `(cherry picked from ladybug <sha>)` to the message.
-- One PR per task. Per AGENTS.md: unpatch the fuzz overlay (`fuzz.ps1 unpatch`) before committing in
-  `RiaGraph/`, and ask before pushing.
+- One PR per task.
 
 ### 2.3 Verification per task
 
-1. `verify.ps1 build`, then the RiaGraph test suite in the Docker build env (`9fc2cfd8d`), including
-   each pick's new regression tests.
-2. Per wave: `verify.ps1 run differential -- smoke`, a short `cyphuzz` run, and a `fuzz` run on the
-   ASan+UBSan build. The `validation-engineer` agent can run these; storage waves (1) and planner
-   waves (5) need the longer campaigns.
+1. The RiaGraph test suite in the Docker build env (`9fc2cfd8d`), including each pick's new
+   regression tests.
+2. Per wave: a short differential and fuzzing run on an ASan+UBSan build; storage waves (1) and
+   planner waves (5) need longer runs.
 
 ---
 
@@ -181,7 +179,7 @@ Run T02 before this task: `1bd9b9959`'s symptom is caught by the dictionary vali
 | SHA | What | Notes |
 |---|---|---|
 | `6c292d2b8` | Unaligned string hash access | Clean |
-| `2092c4284` | ALP decode overflow, null deref in `delete_executor` finalize, memcpy for packed FT rows | Reject: `.github/workflows/nightly-sanitizers.yml` — **drop** those hunks (sanitizer runs live in the verification repo; schedules were removed in `ed3cca737`) |
+| `2092c4284` | ALP decode overflow, null deref in `delete_executor` finalize, memcpy for packed FT rows | Reject: `.github/workflows/nightly-sanitizers.yml` — **drop** those hunks (the nightly sanitizer schedules were removed in `ed3cca737`) |
 | `55a45e520` | More memcpy fixes + **ALTER default-value evaluator bound to a null ResultSet** (Finding 5) | Clean. Review point: upstream binds a function-local `static ResultSet` shared by every database and thread. It is safe only while the evaluator never writes to it. Consider a per-operator empty `ResultSet` member as a follow-up. |
 
 ### T08 — intersect kernels (perf; must sit between T07 and T09)
@@ -207,9 +205,9 @@ All clean.
 | `399903bd8` | Portable int128 add/sub (MSVC has no `__int128`) | Clean, mandatory: `6cd21a2b1` breaks the Windows build without it |
 | `ee94b150a` | Exhaustive enum switches (turns a missing-case bug class into a build error) | Clean |
 
-**Verification-repo follow-up after T07/T09:** remove the `shift-exponent` and
-`null-pointer-dereference` scopes for Findings 4 and 5 from `fuzz/suppressions/ubsan-ignorelist.txt`,
-rebuild ASan, rerun the reproducers, and mark both fixed. Keep the `[alignment]` suppression.
+**Follow-up after T07/T09:** rerun the reproducers of Findings 4 and 5 on an ASan+UBSan build
+without their `shift-exponent` and `null-pointer-dereference` suppressions, and mark both fixed.
+Keep the alignment suppression.
 
 ### T10 — execution wrong results and crashes
 | SHA | What | Notes |
@@ -269,8 +267,8 @@ mirrors (`--profile <python|nodejs|rust>` for bindings), then bump the pointers 
 | | `b7749f3`, `c941bbb` | Include the Linux variant in the prebuilt cache key (wrong cached lib) |
 | | `47bfd12` | Keep the prebuilt cache out of the crate source tree |
 
-The extension and binding changes need the binding test suites, plus `verify.ps1 run explorer -- build`
-for nodejs.
+The extension and binding changes need the binding test suites, plus a build of the Node.js
+bindings.
 
 ---
 
@@ -299,7 +297,7 @@ Apply in this order (dry run: all clean except as noted):
 | 16 | `ad0397859` | Anti-edge rewrite accepts the bushy triangle join (regression from #14) |
 | 17 | `37bf0dc83` | Fix: by-value temporaries in `planOptionalMatch` → hang/SIGSEGV on MERGE/OPTIONAL with a property predicate (regression from #8) |
 
-Gate: the full e2e suite, then a long differential + cyphuzz campaign that focuses on `MERGE`,
+Gate: the full e2e suite, then a long differential and fuzzing campaign that focuses on `MERGE`,
 `OPTIONAL MATCH`, `EXISTS`/`COUNT {}` subqueries, `COLLECT … IN`, and `COUNT(DISTINCT)`.
 Upstream itself only validated on LDBC SF1/LSQB.
 
@@ -324,7 +322,7 @@ Upstream itself only validated on LDBC SF1/LSQB.
 | `f250c2746` | Update production releases script | Upstream release process |
 | `d13be4dd2`, `f96d38e53`, `3d15b4f39` | Split debug symbols out of Python wheels | Upstream PyPI packaging; we distribute via GitHub only (D4). Revisit when we publish wheels. |
 | `0998466d9` | LSQB benchmark runs the TestPyPI nightly wheel | Upstream infrastructure |
-| `5936a18c1`, `300108914`, `bfe9b2e76`, `2d69bd3d7` | Nightly sanitizer workflow tweaks | Sanitizer runs live in the verification repo. `2d69bd3d7`'s decision (no alignment checks) already matches our `[alignment]` suppression. |
+| `5936a18c1`, `300108914`, `bfe9b2e76`, `2d69bd3d7` | Nightly sanitizer workflow tweaks | No nightly sanitizer workflow here. `2d69bd3d7`'s decision (no alignment checks) already matches our alignment suppression. |
 | `e2e533b29`, `df20d4a47`, `2161c0f8d` | `workflow_dispatch` "all platforms" option (two of them cancel out) | CI convenience |
 | `dad846de4`, `057e5dd95`, `a90c1aa21`, `d135ac159`, `3517aaf98`, `26264904c`, `9d4598a15`, `7a089588d` | Submodule pointer bumps | They point at ladybug repos; the content is handled in Wave 4 |
 
@@ -389,7 +387,7 @@ All five waves are applied on **`upstream/integration-2026-10`**. The wave branc
 **Verification**
 
 - Final branch tip (`6199221b4`) on the Docker build env: 2862 ctest tests run, all pass except three `extension.*` tests that download from a host that returns 404 (no extensions are published there yet). `AnonymousParquetDeleteReload` needs its fixture generated first (`scripts/generate-dictionary-bug-fixture.py`, as `docker/build-env/verify.sh` does). Waves 1-4 were also verified wave by wave, as recorded in the commit messages.
-- Review (2026-10-05): every selected pick was re-derived from upstream through `riag-rename.py --patch` and compared with its commit. 94 of 104 core picks and all 11 submodule picks are identical; the other 10 differ only by the deviations above and the logged hand-merges. The verification repo's differential, planner-probe, cyphuzz and ASan+UBSan runs on the final branch report only previously known defects, and the planning time of the fuzzer's timeout inputs is unchanged from `main`.
+- Review (2026-10-05): every selected pick was re-derived from upstream through `riag-rename.py --patch` and compared with its commit. 94 of 104 core picks and all 11 submodule picks are identical; the other 10 differ only by the deviations above and the logged hand-merges. Differential, planner-probe, query-fuzzing and ASan+UBSan runs on the final branch report only previously known defects, and the planning time of the fuzzer's timeout inputs is unchanged from `main`.
 - Not build-verified: the three extension picks (the extension repo is still `lbug`-named until Phase 6) and the rust `localize-symbols` path. CI has not run on this branch yet, so the Windows/macOS picks (`fe34d7865`, `399903bd8`, `654f24953`, `a900d2b40`, T13) are verified by reading only.
-- Still open: a long (multi-hour) ASan+UBSan campaign and a long cyphuzz run focused on MERGE, OPTIONAL MATCH, COLLECT-IN and COUNT(DISTINCT); the review ran a short one of each.
+- Still open: a long (multi-hour) ASan+UBSan campaign and a long query-fuzzing run focused on MERGE, OPTIONAL MATCH, COLLECT-IN and COUNT(DISTINCT); the review ran a short one of each.
 

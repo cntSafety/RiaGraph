@@ -42,6 +42,7 @@
 #include "storage/index/index.h"
 #include "storage/page_allocator.h"
 #include "storage/page_manager.h"
+#include "storage/partition_storage_registry.h"
 #include "storage/shadow_file.h"
 #include "storage/storage_manager.h"
 #include "storage/table/csr_chunked_node_group.h"
@@ -53,6 +54,7 @@
 #include "storage/wal/checksum_writer.h"
 #include "storage/wal/wal.h"
 #include "test_env.h"
+#include "test_runner/fsm_leak_checker.h"
 #include "transaction/transaction_manager.h"
 #include <format>
 
@@ -4484,6 +4486,9 @@ public:
         return inner.allocatePageRange(numPages);
     }
     void freePageRange(PageRange block) override { inner.freePageRange(block); }
+    bool revokeFreedPageRange(PageRange block) override {
+        return inner.revokeFreedPageRange(block);
+    }
 
 private:
     PageAllocator& inner;
@@ -9198,6 +9203,829 @@ TEST_F(PartitionCrashRecoveryTest, HashParentSurvivesCrashRecovery) {
     runQuery("CREATE (:H {id: 5, amount: 50});");
     EXPECT_EQ(scanIDs("MATCH (n:H) RETURN n.id ORDER BY n.id;"),
         std::vector<int64_t>({1, 2, 3, 4, 5}));
+}
+
+// Checks that no page has two owners. The owners are the on-disk column chunks and index ranges
+// of the given tables (as CALL storage_info lists them), the catalog and metadata ranges of the
+// database header, and the free list. A page with two owners is handed out twice: a later write
+// to one owner corrupts the other. Run it right after a successful checkpoint, when no freed page
+// is waiting for the next one. The header and free list are those of `storageManager`, by default
+// the one of the graph in use; the tables must live in its file.
+static void checkEveryPageHasOneOwner(main::Connection& conn,
+    const std::vector<std::string>& tables, StorageManager* storageManager = nullptr) {
+    std::vector<std::pair<PageRange, std::string>> owned;
+    const auto own = [&](uint64_t startPageIdx, uint64_t numPages, std::string owner) {
+        if (numPages == 0 || startPageIdx == INVALID_PAGE_IDX) {
+            return;
+        }
+        owned.emplace_back(
+            PageRange(static_cast<page_idx_t>(startPageIdx), static_cast<page_idx_t>(numPages)),
+            std::move(owner));
+    };
+    for (const auto& table : tables) {
+        auto res = conn.query(std::format(
+            "CALL storage_info('{}') RETURN residency, column_name, start_page_idx, num_pages",
+            table));
+        ASSERT_TRUE(res->isSuccess()) << res->getErrorMessage();
+        while (res->hasNext()) {
+            const auto row = res->getNext();
+            if (row->getValue(0)->getValue<std::string>() != "ON_DISK") {
+                continue;
+            }
+            own(row->getValue(2)->getValue<int64_t>(), row->getValue(3)->getValue<int64_t>(),
+                table + "." + row->getValue(1)->getValue<std::string>());
+        }
+    }
+    auto& context = *conn.getClientContext();
+    if (storageManager == nullptr) {
+        storageManager = StorageManager::Get(context);
+    }
+    const auto* header = storageManager->getOrInitDatabaseHeader(context);
+    own(header->catalogPageRange.startPageIdx, header->catalogPageRange.numPages, "catalog");
+    own(header->metadataPageRange.startPageIdx, header->metadataPageRange.numPages, "metadata");
+    auto* pageManager = storageManager->getDataFH()->getPageManager();
+    for (const auto& range : pageManager->getFreeEntries(0, pageManager->getNumFreeEntries())) {
+        own(range.startPageIdx, range.numPages, "free");
+    }
+    std::ranges::sort(owned,
+        [](const auto& a, const auto& b) { return a.first.startPageIdx < b.first.startPageIdx; });
+    for (auto i = 1u; i < owned.size(); i++) {
+        const auto& [previous, previousOwner] = owned[i - 1];
+        const auto& [range, owner] = owned[i];
+        ASSERT_GE(range.startPageIdx, previous.startPageIdx + previous.numPages)
+            << "pages [" << range.startPageIdx << ", +" << range.numPages << ") of " << owner
+            << " overlap pages [" << previous.startPageIdx << ", +" << previous.numPages << ") of "
+            << previousOwner;
+    }
+}
+
+// A failed checkpoint must leave an ART index (primary or secondary) on the tree it holds. It
+// used to point the tree back at the range of the checkpoint before: the retry skips the table,
+// which counts as checkpointed, so the image named a tree without the keys added since; and the
+// range recorded for that was never dropped, so a later failed checkpoint that skipped the table
+// pointed the tree at pages freed long ago and owned by another table by then.
+class ArtCheckpointRollbackStateTest : public CheckpointRetryAfterFailureTest {
+public:
+    void run(const std::string& query) const {
+        auto res = conn->query(query);
+        ASSERT_TRUE(res->isSuccess()) << query << "\n" << res->getErrorMessage();
+    }
+
+    int64_t count(const std::string& query) const {
+        auto res = conn->query(query);
+        EXPECT_TRUE(res->isSuccess()) << query << "\n" << res->getErrorMessage();
+        if (!res->isSuccess() || !res->hasNext()) {
+            return -1;
+        }
+        return res->getNext()->getValue(0)->getValue<int64_t>();
+    }
+
+    void insertA(int64_t begin, int64_t end) const {
+        run(std::format("UNWIND range({}, {}) AS i CREATE (:A {{id: i, s: 'key-' + "
+                        "cast(i, 'STRING')}})",
+            begin, end - 1));
+    }
+
+    // Every key resolves through the index to exactly its own row.
+    void checkLookups(int64_t numRows) const {
+        for (const auto key : {int64_t{0}, int64_t{7}, numRows / 2 + 3, numRows - 1}) {
+            EXPECT_EQ(count(std::format("MATCH (a:A) WHERE a.id = {} RETURN count(*)", key)), 1)
+                << "id " << key;
+            EXPECT_EQ(count(std::format("MATCH (a:A) WHERE a.s = 'key-{}' RETURN count(*)", key)),
+                1)
+                << "s " << key;
+        }
+        EXPECT_EQ(count("MATCH (a:A) RETURN count(*)"), numRows);
+    }
+
+    void runScenario(bool primary) {
+        constexpr int64_t half = 20000;
+        if (primary) {
+            // Without the default hash index the ART index becomes the primary-key index.
+            run("CALL enable_default_hash_index=false");
+        }
+        run("CREATE NODE TABLE A(id INT64, s STRING, PRIMARY KEY(id))");
+        run(primary ? "CREATE ART INDEX a_pk FOR (a:A) ON (a.id)" :
+                      "CREATE ART INDEX a_s FOR (a:A) ON (a.s)");
+        insertA(0, half);
+        checkpoint();
+        // The tree is written to a new range and the old one freed.
+        insertA(half, 2 * half);
+        checkpoint();
+        // An unrelated table takes the pages that just became free, in a checkpoint that skips A.
+        run("CREATE NODE TABLE B(id INT64, s STRING, PRIMARY KEY(id))");
+        run(std::format("UNWIND range(0, {}) AS i CREATE (:B {{id: i, s: 'other-' + "
+                        "cast(i, 'STRING') + '-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'}})",
+            2 * half));
+        checkpoint();
+        // A checkpoint that again skips A fails; A's tree must stay where the last one put it.
+        run("CREATE (:B {id: -1, s: 'one'})");
+        failCheckpointWith<FlakyCheckpointerFailsOnSerialization>();
+        checkpoint();
+        // Before the reopen: a tree read from B's pages can claim any amount of memory.
+        checkEveryPageHasOneOwner(*conn, {"A", "B"});
+        if (HasFatalFailure()) {
+            return;
+        }
+        checkLookups(2 * half);
+        createDBAndConn();
+        run("CALL force_checkpoint_on_close=false");
+        run("CALL auto_checkpoint=false");
+        checkLookups(2 * half);
+        EXPECT_EQ(count("MATCH (b:B) WHERE b.s STARTS WITH 'other-' RETURN count(*)"),
+            2 * half + 1);
+        // Rewriting A's tree frees the range A names, which must be A's own.
+        insertA(2 * half, 2 * half + 10);
+        checkpoint();
+        checkEveryPageHasOneOwner(*conn, {"A", "B"});
+        createDBAndConn();
+        checkLookups(2 * half + 10);
+        EXPECT_EQ(count("MATCH (b:B) WHERE b.s STARTS WITH 'other-' RETURN count(*)"),
+            2 * half + 1);
+    }
+
+    // The checkpoint fails after it checkpointed A, so A counts as checkpointed and the retry
+    // skips it: the tree the failed checkpoint wrote is the one the retry's image must name.
+    void runRetryScenario(bool primary) {
+        constexpr int64_t half = 20000;
+        if (primary) {
+            run("CALL enable_default_hash_index=false");
+        }
+        run("CREATE NODE TABLE A(id INT64, s STRING, PRIMARY KEY(id))");
+        run(primary ? "CREATE ART INDEX a_pk FOR (a:A) ON (a.id)" :
+                      "CREATE ART INDEX a_s FOR (a:A) ON (a.s)");
+        insertA(0, half);
+        checkpoint();
+        insertA(half, 2 * half);
+        failCheckpointWith<FlakyCheckpointerFailsOnSerialization>();
+        checkpoint();
+        checkEveryPageHasOneOwner(*conn, {"A"});
+        if (HasFatalFailure()) {
+            return;
+        }
+        checkLookups(2 * half);
+        createDBAndConn();
+        run("CALL force_checkpoint_on_close=false");
+        run("CALL auto_checkpoint=false");
+        checkLookups(2 * half);
+    }
+};
+
+TEST_F(ArtCheckpointRollbackStateTest, PrimaryIndexSurvivesLaterFailedCheckpoint) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    runScenario(true /*primary*/);
+}
+
+TEST_F(ArtCheckpointRollbackStateTest, SecondaryIndexSurvivesLaterFailedCheckpoint) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    runScenario(false /*primary*/);
+}
+
+TEST_F(ArtCheckpointRollbackStateTest, PrimaryIndexKeepsTreeOfFailedCheckpointOnRetry) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    runRetryScenario(true /*primary*/);
+}
+
+TEST_F(ArtCheckpointRollbackStateTest, SecondaryIndexKeepsTreeOfFailedCheckpointOnRetry) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    runRetryScenario(false /*primary*/);
+}
+
+// Fails the n-th page allocation of the storage phase (counting from 1), so that a loop over n
+// stops a checkpoint at each allocation of the node groups it rewrites.
+class FailNthAllocationPageAllocator final : public PageAllocator {
+public:
+    FailNthAllocationPageAllocator(PageAllocator& inner, uint64_t& remaining)
+        : PageAllocator(inner.getDataFH()), inner{inner}, remaining{remaining} {}
+
+    PageRange allocatePageRange(page_idx_t numPages) override {
+        if (remaining > 0 && --remaining == 0) {
+            throw RuntimeException("checkpoint failed.");
+        }
+        return inner.allocatePageRange(numPages);
+    }
+    void freePageRange(PageRange block) override { inner.freePageRange(block); }
+    bool revokeFreedPageRange(PageRange block) override {
+        return inner.revokeFreedPageRange(block);
+    }
+
+private:
+    PageAllocator& inner;
+    uint64_t& remaining;
+};
+
+// The storage phase with the allocator above; fails after it if the allocation never came.
+class FlakyCheckpointerFailsAtAllocation final : public Checkpointer {
+public:
+    FlakyCheckpointerFailsAtAllocation(main::ClientContext& context, uint64_t& remaining)
+        : Checkpointer(context), remaining{remaining} {}
+
+    bool checkpointStorage() override {
+        for (const auto& target : checkpointTargets) {
+            FailNthAllocationPageAllocator pageAllocator(
+                *target.storageManager->getDataFH()->getPageManager(), remaining);
+            const Transaction snapshotTxn(TransactionType::CHECKPOINT,
+                Transaction::DUMMY_TRANSACTION_ID, snapshotTS);
+            target.storageManager->checkpoint(&clientContext, *target.catalog, snapshotTxn,
+                pageAllocator, tableEpochWatermarksByManager.at(target.storageManager));
+        }
+        throw RuntimeException("checkpoint failed after its storage phase.");
+    }
+
+private:
+    uint64_t& remaining;
+};
+
+// A checkpoint that fails must leave the pages it freed free, except those it hands back to
+// their owner: the ranges of a header that stays in place and the pages of a CSR group that
+// restores its chunks. The rollback used to drop every free of the failed checkpoint, so the
+// pages of a dropped table or index and the old pages of rewritten chunks were never reused
+// (#336). Handing back too much would give a page two owners instead, which
+// checkEveryPageHasOneOwner catches; FSMLeakChecker catches a page that nothing owns.
+class FailedCheckpointPageReuseTest : public CheckpointRetryAfterFailureTest {
+public:
+    static constexpr int64_t NUM_BIG_ROWS = 20000;
+
+    void run(const std::string& query) const {
+        auto res = conn->query(query);
+        ASSERT_TRUE(res->isSuccess()) << query << "\n" << res->getErrorMessage();
+    }
+
+    int64_t count(const std::string& query) const {
+        auto res = conn->query(query);
+        EXPECT_TRUE(res->isSuccess()) << query << "\n" << res->getErrorMessage();
+        if (!res->isSuccess() || !res->hasNext()) {
+            return -1;
+        }
+        return res->getNext()->getValue(0)->getValue<int64_t>();
+    }
+
+    uint64_t fileSize() const { return std::filesystem::file_size(databasePath); }
+
+    void reopen() {
+        createDBAndConn();
+        run("CALL force_checkpoint_on_close=false");
+        run("CALL auto_checkpoint=false");
+    }
+
+    // The pages of the storage manager's file that are not free.
+    static uint64_t usedPages(StorageManager& storageManager) {
+        auto& pageManager = *storageManager.getDataFH()->getPageManager();
+        uint64_t numFreePages = 0;
+        for (const auto& range : pageManager.getFreeEntries(0, pageManager.getNumFreeEntries())) {
+            numFreePages += range.numPages;
+        }
+        return storageManager.getDataFH()->getNumPages() - numFreePages;
+    }
+    uint64_t usedPages() const { return usedPages(*StorageManager::Get(*getClientContext(*conn))); }
+
+    void fillBig(bool withRel, bool withIndex) {
+        run("CREATE NODE TABLE Big(id INT64, g INT64, s STRING, PRIMARY KEY(id))");
+        if (withRel) {
+            run("CREATE REL TABLE BigRel(FROM Big TO Big, w INT64)");
+        }
+        if (withIndex) {
+            run("CREATE ART INDEX big_s FOR (b:Big) ON (b.s)");
+        }
+        run(std::format("UNWIND range(1, {}) AS i CREATE (:Big {{id: i, g: i % 97, s: "
+                        "'payload-' + cast(i, 'STRING') + '-xxxxxxxxxxxxxxxxxxxxxxxx'}})",
+            NUM_BIG_ROWS));
+        if (withRel) {
+            run(std::format("UNWIND range(1, {}) AS i MATCH (a:Big {{id: i}}), (b:Big {{id: i + "
+                            "1}}) CREATE (a)-[:BigRel {{w: i}}]->(b)",
+                NUM_BIG_ROWS - 1));
+        }
+    }
+
+    // Rewrites every row of Big, with a failed checkpoint before each successful one. Without
+    // a leak the pages in use stay where the first rewrite left them, give or take the longer
+    // strings; a leak adds a rewrite's worth with every failed checkpoint.
+    template<typename FAILING_CHECKPOINTER>
+    void rewriteAcrossFailedCheckpoints() {
+        fillBig(false /*withRel*/, false /*withIndex*/);
+        checkpoint();
+        std::vector<uint64_t> used;
+        for (auto round = 0; round < 4; round++) {
+            run(std::format("MATCH (b:Big) SET b.s = 'r{}-' + b.s, b.g = b.g + 1", round));
+            failCheckpointWith<FAILING_CHECKPOINTER>();
+            checkpoint();
+            checkEveryPageHasOneOwner(*conn, {"test", "Big"});
+            if (HasFatalFailure()) {
+                return;
+            }
+            used.push_back(usedPages());
+        }
+        EXPECT_LE(used.back(), used.front() + used.front() / 4)
+            << "pages in use after each round: " << used[0] << " " << used[1] << " " << used[2]
+            << " " << used[3];
+        reopen();
+        EXPECT_EQ(count("MATCH (b:Big) WHERE b.s STARTS WITH 'r3-r2-r1-r0-payload-' AND b.g = "
+                        "b.id % 97 + 4 RETURN count(*)"),
+            NUM_BIG_ROWS);
+        FSMLeakChecker::checkForLeakedPages(conn.get());
+    }
+};
+
+TEST_F(FailedCheckpointPageReuseTest, RewriteAcrossFailedStoragePhase) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    rewriteAcrossFailedCheckpoints<FlakyCheckpointerFailsOnCheckpointStorage>();
+}
+
+TEST_F(FailedCheckpointPageReuseTest, RewriteAcrossFailedSerialization) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    rewriteAcrossFailedCheckpoints<FlakyCheckpointerFailsOnSerialization>();
+}
+
+TEST_F(FailedCheckpointPageReuseTest, RewriteAcrossFailedHeaderWrite) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    rewriteAcrossFailedCheckpoints<FlakyCheckpointerFailsOnWritingHeader>();
+}
+
+TEST_F(FailedCheckpointPageReuseTest, RewriteAcrossFailedShadowFlush) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    rewriteAcrossFailedCheckpoints<FlakyCheckpointerFailsOnFlushingShadow>();
+}
+
+TEST_F(FailedCheckpointPageReuseTest, RewriteAcrossFailedCheckpointLogging) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    rewriteAcrossFailedCheckpoints<FlakyCheckpointerFailsOnLoggingCheckpoint>();
+}
+
+// The report's first case: the pages of a dropped table are free in the image the next
+// checkpoint writes, so re-creating the table after a reopen reuses them.
+TEST_F(FailedCheckpointPageReuseTest, DroppedTableFreedByFailedCheckpointIsReused) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    fillBig(true /*withRel*/, false /*withIndex*/);
+    checkpoint();
+    const auto sizeWithTable = fileSize();
+    run("DROP TABLE BigRel");
+    run("DROP TABLE Big");
+    failCheckpointWith<FlakyCheckpointerFailsOnSerialization>();
+    checkpoint();
+    checkEveryPageHasOneOwner(*conn, {"test"});
+    reopen();
+    fillBig(true /*withRel*/, false /*withIndex*/);
+    checkpoint();
+    // 3,862,528 -> 4,042,752 bytes without the failed checkpoint, 7,692,288 with it before.
+    EXPECT_LE(fileSize(), sizeWithTable + sizeWithTable / 4) << "before " << sizeWithTable;
+    EXPECT_EQ(count("MATCH (:Big)-[e:BigRel]->(:Big) RETURN count(e)"), NUM_BIG_ROWS - 1);
+    FSMLeakChecker::checkForLeakedPages(conn.get());
+}
+
+// The same for a dropped ART index, reclaimed in the same storage phase.
+TEST_F(FailedCheckpointPageReuseTest, DroppedIndexFreedByFailedCheckpointIsReused) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    fillBig(false /*withRel*/, true /*withIndex*/);
+    checkpoint();
+    const auto sizeWithIndex = fileSize();
+    run("DROP INDEX Big.big_s");
+    failCheckpointWith<FlakyCheckpointerFailsOnSerialization>();
+    checkpoint();
+    checkEveryPageHasOneOwner(*conn, {"test", "Big"});
+    reopen();
+    run("CREATE ART INDEX big_s FOR (b:Big) ON (b.s)");
+    checkpoint();
+    // 3,895,296 -> 3,907,584 bytes without the failed checkpoint, 4,734,976 with it before.
+    EXPECT_LE(fileSize(), sizeWithIndex + sizeWithIndex / 10) << "before " << sizeWithIndex;
+    EXPECT_EQ(count("MATCH (b:Big) WHERE b.s = 'payload-777-xxxxxxxxxxxxxxxxxxxxxxxx' RETURN "
+                    "count(*)"),
+        1);
+    FSMLeakChecker::checkForLeakedPages(conn.get());
+}
+
+// A failure after the checkpoint record is durable: the reopen recovers the image the failed
+// checkpoint wrote, whose free list must hold the dropped table's pages.
+TEST_F(FailedCheckpointPageReuseTest, DroppedTableFreedByDurableFailedCheckpoint) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    fillBig(true /*withRel*/, false /*withIndex*/);
+    checkpoint();
+    run("DROP TABLE BigRel");
+    run("DROP TABLE Big");
+    failCheckpointWith<FlakyCheckpointerFailsOnApplyingShadow>();
+    reopen();
+    checkEveryPageHasOneOwner(*conn, {"test"});
+    FSMLeakChecker::checkForLeakedPages(conn.get());
+}
+
+// ART trees, primary and secondary, rewritten across failed checkpoints: each failed checkpoint
+// frees the tree it replaced, which nothing names after it.
+TEST_F(FailedCheckpointPageReuseTest, ArtIndexesAcrossFailedCheckpoints) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    run("CALL enable_default_hash_index=false");
+    run("CREATE NODE TABLE A(id INT64, s STRING, PRIMARY KEY(id))");
+    run("CREATE ART INDEX a_pk FOR (a:A) ON (a.id)");
+    run("CREATE ART INDEX a_s FOR (a:A) ON (a.s)");
+    run("CALL enable_default_hash_index=true");
+    checkpoint();
+    for (auto round = 0; round < 4; round++) {
+        run(std::format("UNWIND range({}, {}) AS i CREATE (:A {{id: i, s: 'key-' + "
+                        "cast(i, 'STRING')}})",
+            round * 10000, round * 10000 + 9999));
+        failCheckpointWith<FlakyCheckpointerFailsOnSerialization>();
+        checkpoint();
+        checkEveryPageHasOneOwner(*conn, {"test", "A"});
+        if (HasFatalFailure()) {
+            return;
+        }
+    }
+    reopen();
+    for (const auto key : {0, 9999, 10000, 25003, 39999}) {
+        EXPECT_EQ(count(std::format("MATCH (a:A) WHERE a.id = {} RETURN count(*)", key)), 1);
+        EXPECT_EQ(count(std::format("MATCH (a:A) WHERE a.s = 'key-{}' RETURN count(*)", key)), 1);
+    }
+    FSMLeakChecker::checkForLeakedPages(conn.get());
+}
+
+// A graph keeps its own data file, page manager and header; with the header write failing, the
+// graph header is already set when the main one fails, with the serialization failing it is not.
+TEST_F(FailedCheckpointPageReuseTest, GraphRewriteAcrossFailedCheckpoints) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    run("CREATE GRAPH g ANY");
+    run("USE GRAPH g");
+    fillBig(false /*withRel*/, false /*withIndex*/);
+    checkpoint();
+    std::vector<uint64_t> used;
+    for (auto round = 0; round < 4; round++) {
+        run(std::format("MATCH (b:Big) SET b.s = 'r{}-' + b.s", round));
+        if (round % 2 == 0) {
+            failCheckpointWith<FlakyCheckpointerFailsOnWritingHeader>();
+        } else {
+            failCheckpointWith<FlakyCheckpointerFailsOnSerialization>();
+        }
+        checkpoint();
+        checkEveryPageHasOneOwner(*conn, {"Big"});
+        if (HasFatalFailure()) {
+            return;
+        }
+        used.push_back(usedPages());
+    }
+    EXPECT_LE(used.back(), used.front() + used.front() / 4)
+        << "pages in use after each round: " << used[0] << " " << used[1] << " " << used[2] << " "
+        << used[3];
+    reopen();
+    run("USE GRAPH g");
+    EXPECT_EQ(count("MATCH (b:Big) WHERE b.s STARTS WITH 'r3-r2-r1-r0-payload-' RETURN count(*)"),
+        NUM_BIG_ROWS);
+    FSMLeakChecker::checkForLeakedPages(conn.get());
+}
+
+// Partition children keep their own files, page managers and headers. A failed checkpoint keeps
+// what it freed in a child as it does in the main file, and hands back the child's header ranges
+// like the main file's (#336); it used to drop every free of the child, so those pages were never
+// reused. Each table is rewritten four times, with a failed checkpoint before each successful one
+// (failing in the header write, after the children's headers were persisted, and in the
+// serialization, before, in turn) or, for the control C, without. Each round checks that no page
+// of the main file or of a child has two owners, and the rows are checked after a reopen.
+// The children of P must use the pages of C's. P and C have no hash index: a partition child's
+// hash index is not published after a checkpoint, so a failed one makes the next rebuild it in
+// new pages (#367's family), which would hide what is measured here. H keeps it, for the
+// ownership checks.
+TEST_F(FailedCheckpointPageReuseTest, PartitionChildPagesKeepOneOwnerAcrossFailedCheckpoints) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    const auto childStorageManager = [&](const std::string& child) {
+        auto* context = getClientContext(*conn);
+        const auto tableID = catalog::Catalog::Get(*context)
+                                 ->getTableCatalogEntry(&DUMMY_CHECKPOINT_TRANSACTION, child)
+                                 ->getTableID();
+        auto* storageManager = PartitionStorageRegistry::Get(context)->tryGet(tableID);
+        EXPECT_NE(storageManager, nullptr) << child;
+        return storageManager;
+    };
+    const auto rewrite = [&](const std::string& table, bool fail) {
+        run(std::format("CREATE NODE TABLE {}(id INT64, k INT64, s STRING, PRIMARY KEY(id)) "
+                        "PARTITION BY HASH(k) PARTITIONS 2",
+            table));
+        run(std::format("UNWIND range(1, 5000) AS i CREATE (:{} {{id: i, k: i, s: 'payload-' + "
+                        "cast(i, 'STRING') + '-xxxxxxxxxxxxxxxxxxxxxxxx'}})",
+            table));
+        checkpoint();
+        for (auto round = 0; round < 4; round++) {
+            run(std::format("MATCH (p:{}) SET p.s = 'r{}-' + p.s", table, round));
+            if (fail && round % 2 == 0) {
+                failCheckpointWith<FlakyCheckpointerFailsOnWritingHeader>();
+            } else if (fail) {
+                failCheckpointWith<FlakyCheckpointerFailsOnSerialization>();
+            }
+            checkpoint();
+            checkEveryPageHasOneOwner(*conn, {"test"});
+            if (HasFatalFailure()) {
+                return;
+            }
+            for (const auto& child : {table + "_p0", table + "_p1"}) {
+                auto* storageManager = childStorageManager(child);
+                ASSERT_NE(storageManager, nullptr);
+                checkEveryPageHasOneOwner(*conn, {child}, storageManager);
+                if (HasFatalFailure()) {
+                    return;
+                }
+            }
+        }
+    };
+    rewrite("H", true /*fail*/);
+    if (HasFatalFailure()) {
+        return;
+    }
+    run("CALL enable_default_hash_index=false");
+    rewrite("C", false /*fail*/);
+    if (HasFatalFailure()) {
+        return;
+    }
+    rewrite("P", true /*fail*/);
+    if (HasFatalFailure()) {
+        return;
+    }
+    for (const auto* suffix : {"_p0", "_p1"}) {
+        auto* control = childStorageManager(std::string("C") + suffix);
+        auto* failed = childStorageManager(std::string("P") + suffix);
+        ASSERT_NE(control, nullptr);
+        ASSERT_NE(failed, nullptr);
+        // C_p0 ends at 51 pages in use in a 376,832-byte file, P_p0 used to end at
+        // 189 in a 778,240-byte one and now ends at 51 in a 487,424-byte one: the last failed
+        // checkpoint's frees become reusable only after the checkpoint that follows it.
+        EXPECT_LE(usedPages(*failed), usedPages(*control) + usedPages(*control) / 4)
+            << suffix << ": pages in use " << usedPages(*failed) << ", without failures "
+            << usedPages(*control);
+        const auto controlSize = std::filesystem::file_size(control->getDatabasePath());
+        const auto failedSize = std::filesystem::file_size(failed->getDatabasePath());
+        EXPECT_LE(failedSize, controlSize + controlSize / 2)
+            << suffix << ": file size " << failedSize << ", without failures " << controlSize;
+    }
+    reopen();
+    for (const auto* table : {"H", "C", "P"}) {
+        EXPECT_EQ(count(std::format("MATCH (p:{}) WHERE p.s = 'r3-r2-r1-r0-payload-' + "
+                                    "cast(p.id, 'STRING') + '-xxxxxxxxxxxxxxxxxxxxxxxx' RETURN "
+                                    "count(*)",
+                      table)),
+            5000)
+            << table;
+    }
+}
+
+// A CSR group whose own checkpoint throws restores its chunks, which name their old pages
+// again: the frees the group made before it threw must be taken back. Two rel columns get values
+// too wide for their compression, so each is rewritten out of place, its old pages freed once its
+// new ones are written; the loop stops the checkpoint at each page allocation in turn, among them
+// the second column's, after the first column's free. The values are then set back, so that the
+// retry can update both columns in place, in the pages the restored chunks name, instead of
+// freeing them a second time. A free left standing makes those pages free and owned at once.
+TEST_F(FailedCheckpointPageReuseTest, RestoredCSRGroupKeepsItsPages) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    constexpr uint64_t NUM_ALLOCATIONS_TO_FAIL = 12;
+    for (uint64_t failAt = 1; failAt <= NUM_ALLOCATIONS_TO_FAIL; failAt++) {
+        SCOPED_TRACE(std::format("failing allocation {}", failAt));
+        const auto node = std::format("N{}", failAt);
+        const auto rel = std::format("R{}", failAt);
+        run(std::format("CREATE NODE TABLE {}(id INT64 PRIMARY KEY)", node));
+        run(std::format("CREATE REL TABLE {}(FROM {} TO {}, a INT64, b INT64)", rel, node, node));
+        run(std::format("UNWIND range(0, 1999) AS i CREATE (:{} {{id: i}})", node));
+        run(std::format("UNWIND range(0, 1999) AS i MATCH (x:{0}), (y:{0}) WHERE x.id = i AND "
+                        "y.id = (i + 1) % 2000 CREATE (x)-[:{1} {{a: i % 7, b: i % 5}}]->(y)",
+            node, rel));
+        checkpoint();
+        run(std::format(
+            "MATCH ()-[e:{}]->() SET e.a = e.a + 1099511627776, e.b = e.b + 1099511627776", rel));
+        auto remaining = failAt;
+        FlakyCheckpointer flakyCheckpointer([&remaining](main::ClientContext& context) {
+            return std::make_unique<FlakyCheckpointerFailsAtAllocation>(context, remaining);
+        });
+        auto* context = getClientContext(*conn);
+        flakyCheckpointer.setCheckpointer(*context);
+        ASSERT_FALSE(conn->query("CHECKPOINT;")->isSuccess());
+        FlakyCheckpointer::resetCheckpointer(*context);
+        run(std::format(
+            "MATCH ()-[e:{}]->() SET e.a = e.a - 1099511627776, e.b = e.b - 1099511627776", rel));
+        checkpoint();
+        checkEveryPageHasOneOwner(*conn, {"test", node, rel});
+        if (HasFatalFailure()) {
+            return;
+        }
+    }
+    reopen();
+    for (uint64_t failAt = 1; failAt <= NUM_ALLOCATIONS_TO_FAIL; failAt++) {
+        // sum(i % 7) and sum(i % 5) over i in [0, 2000).
+        EXPECT_EQ(
+            count(std::format(
+                "MATCH ()-[e:R{}]->() RETURN cast(sum(e.a) * 10000 + sum(e.b) AS INT64)", failAt)),
+            5995 * 10000 + 4000);
+    }
+    // No FSMLeakChecker: the pages the failed group allocated are named by nothing (a leak, see
+    // CSRNodeGroup::checkpoint).
+}
+
+// A failed checkpoint must leave a partitioned table's committed changes for the retry to commit
+// (#366). Two things lost them. The storage phase counts every table it got to as checkpointed,
+// so the retry skips them and reports no storage change; the main file's metadata, which holds
+// the children's chunk metadata, was rewritten only if the main file's page manager had changed,
+// which a failure before the serialization never does for a change that is all in the children:
+// the image kept naming the children's old pages. And a child writes its in-place updates
+// through its own shadow file, which the rollback discarded. The retry now rewrites the metadata
+// of every file whose checkpoint failed, and the children's shadow files survive a failed
+// checkpoint like the main file's; a crash before the main header still discards them.
+class PartitionFailedCheckpointTest : public FailedCheckpointPageReuseTest {
+public:
+    static constexpr int64_t NUM_ROWS = 5000;
+
+    // P is partitioned by k; with `partitioned` false, it is a plain table.
+    void createTable(bool partitioned = true) {
+        run(std::format("CREATE NODE TABLE P(id INT64, k INT64, v INT64, s STRING, PRIMARY "
+                        "KEY(id)){}",
+            partitioned ? " PARTITION BY HASH(k) PARTITIONS 2" : ""));
+        run(std::format("UNWIND range(1, {}) AS i CREATE (:P {{id: i, k: i, v: i, s: 'payload-' "
+                        "+ cast(i, 'STRING')}})",
+            NUM_ROWS));
+        checkpoint();
+    }
+
+    // Each round prefixes every string: the string column is rewritten to new pages.
+    void setRound(int round) const {
+        run(std::format("MATCH (p:P) SET p.s = 'r{}-' + p.s", round));
+    }
+
+    // Every row carries the prefixes of the first `numRounds` rounds, and its own id.
+    void checkRows(int numRounds) const {
+        std::string prefix;
+        for (auto round = numRounds - 1; round >= 0; round--) {
+            prefix += std::format("r{}-", round);
+        }
+        EXPECT_EQ(count("MATCH (p:P) RETURN count(*)"), NUM_ROWS);
+        EXPECT_EQ(count(std::format("MATCH (p:P) WHERE p.s = '{}payload-' + cast(p.id, 'STRING') "
+                                    "RETURN count(*)",
+                      prefix)),
+            NUM_ROWS)
+            << "prefix " << prefix;
+    }
+
+    // v = id + 1 fits the compression of v = id, so the SET is written in place, through the
+    // shadow file. Its chunk statistics change too: the last filter reads them.
+    void checkIncrementedV() const {
+        EXPECT_EQ(count("MATCH (p:P) WHERE p.v = p.id + 1 RETURN count(*)"), NUM_ROWS);
+        EXPECT_EQ(count(std::format("MATCH (p:P) WHERE p.v > {} RETURN count(*)", NUM_ROWS)), 1);
+    }
+
+    // An in-place SET, a checkpoint failing in the serialization, a retry, a reopen.
+    void runInPlaceUpdate(bool partitioned) {
+        createTable(partitioned);
+        run("MATCH (p:P) SET p.v = p.v + 1");
+        failCheckpointWith<FlakyCheckpointerFailsOnSerialization>();
+        checkIncrementedV();
+        checkpoint();
+        checkIncrementedV();
+        reopen();
+        checkIncrementedV();
+    }
+
+    // The ownership check of each child's file, as in
+    // PartitionChildPagesKeepOneOwnerAcrossFailedCheckpoints.
+    void checkChildPages() const {
+        auto* context = getClientContext(*conn);
+        for (const auto* child : {"P_p0", "P_p1"}) {
+            const auto tableID = catalog::Catalog::Get(*context)
+                                     ->getTableCatalogEntry(&DUMMY_CHECKPOINT_TRANSACTION, child)
+                                     ->getTableID();
+            auto* childStorageManager = PartitionStorageRegistry::Get(context)->tryGet(tableID);
+            ASSERT_NE(childStorageManager, nullptr) << child;
+            checkEveryPageHasOneOwner(*conn, {child}, childStorageManager);
+            if (HasFatalFailure()) {
+                return;
+            }
+        }
+    }
+
+    // `numRounds` rounds of "SET every row, CHECKPOINT"; with `fail`, a CHECKPOINT failing in the
+    // serialization, before anything is allocated in the main file, comes before each successful
+    // one. (A failure after the serialization had changed the main file's page manager, so the
+    // metadata was rewritten anyway.)
+    void runRounds(int numRounds, bool fail) {
+        createTable();
+        for (auto round = 0; round < numRounds; round++) {
+            setRound(round);
+            if (fail) {
+                failCheckpointWith<FlakyCheckpointerFailsOnSerialization>();
+            }
+            checkpoint();
+            checkChildPages();
+            if (HasFatalFailure()) {
+                return;
+            }
+        }
+        checkRows(numRounds);
+        reopen();
+        checkRows(numRounds);
+    }
+};
+
+// The report's case: one failed checkpoint, a successful one, a reopen. The SET was lost.
+TEST_F(PartitionFailedCheckpointTest, UpdatesSurviveFailedCheckpoint) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    runRounds(1, true /*fail*/);
+}
+
+// Four rounds: the read after the reopen failed with "String dictionary index is outside the
+// offset table".
+TEST_F(PartitionFailedCheckpointTest, UpdatesSurviveRepeatedFailedCheckpoints) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    runRounds(4, true /*fail*/);
+}
+
+// The control: the same rounds without the failures.
+TEST_F(PartitionFailedCheckpointTest, UpdatesSurviveCheckpointsControl) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    runRounds(4, false /*fail*/);
+}
+
+// An in-place update of a child lives in the child's shadow file until a checkpoint applies it.
+TEST_F(PartitionFailedCheckpointTest, InPlaceUpdatesSurviveFailedCheckpoint) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    runInPlaceUpdate(true /*partitioned*/);
+}
+
+// The same for a table in the main file: its data is in the main shadow file, which survived,
+// but its chunk statistics are in the metadata the retry has to rewrite.
+TEST_F(PartitionFailedCheckpointTest, MainFileInPlaceUpdatesSurviveFailedCheckpoint) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    runInPlaceUpdate(false /*partitioned*/);
+}
+
+// A crash leaves the shadow files the children keep across a failed checkpoint on disk, flushed
+// with their headers. Without a durable checkpoint record, recovery must discard them and come
+// back to the committed state: right after a failed checkpoint, and when a retry dies between
+// the children's shadow files and the main header.
+TEST_F(PartitionFailedCheckpointTest, CrashAfterFailedCheckpointRecoversCommittedState) {
+    if (inMemMode || systemConfig->checkpointThreshold == 0) {
+        GTEST_SKIP();
+    }
+    createTable();
+    setRound(0);
+    failCheckpointWith<FlakyCheckpointerFailsOnWritingHeader>();
+    auto* context = getClientContext(*conn);
+    for (auto* childManager :
+        main::DatabaseManager::Get(*context)->getPartitionStorageRegistry()->getAllManagers()) {
+        EXPECT_TRUE(std::filesystem::exists(
+            StorageUtils::getShadowFilePath(childManager->getDatabasePath())))
+            << childManager->getDatabasePath();
+    }
+    // The crash: a teardown that does not checkpoint.
+    reopen();
+    checkRows(1);
+
+    setRound(1);
+    failCheckpointWith<FlakyCheckpointerFailsOnWritingHeader>();
+    setRound(2);
+    // The retry dies after the children's shadow files are durable, before the main header.
+    context = getClientContext(*conn);
+    auto stagedCheckpoint = std::make_unique<Checkpointer>(*context);
+    stagedCheckpoint->beginCheckpoint(0);
+    stagedCheckpoint->checkpointStoragePhase();
+    stagedCheckpoint->persistPartitionChildFiles();
+    stagedCheckpoint.reset();
+    reopen();
+    checkRows(3);
+    checkpoint();
+    checkChildPages();
+    reopen();
+    checkRows(3);
 }
 
 } // namespace testing

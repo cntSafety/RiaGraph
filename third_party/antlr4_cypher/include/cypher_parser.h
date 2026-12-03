@@ -423,6 +423,7 @@ public:
     antlr4::tree::TerminalNode *NAMESPACE();
     std::vector<OC_SymbolicNameContext *> oC_SymbolicName();
     OC_SymbolicNameContext* oC_SymbolicName(size_t i);
+    OC_ParameterContext *oC_Parameter();
     IC_IfNotExistsContext *iC_IfNotExists();
     antlr4::tree::TerminalNode *DROP();
     IC_IfExistsContext *iC_IfExists();
@@ -444,6 +445,7 @@ public:
     antlr4::tree::TerminalNode *IN();
     antlr4::tree::TerminalNode *SP();
     IC_NamespaceListContext *iC_NamespaceList();
+    OC_ParameterContext *oC_Parameter();
 
    
   };
@@ -2165,6 +2167,7 @@ public:
     OC_VariableContext *oC_Variable();
     antlr4::tree::TerminalNode *IN();
     IC_NamespaceNameContext *iC_NamespaceName();
+    OC_ParameterContext *oC_Parameter();
 
    
   };

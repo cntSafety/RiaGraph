@@ -25,6 +25,10 @@ void WALReplayer::replayNodeUpdateRecord(const WALRecord& walRecord) const {
         *nodeIDVector, *updateRecord.ownedPropertyVector);
     DASSERT(transaction::Transaction::Get(clientContext) &&
             transaction::Transaction::Get(clientContext)->isRecovery());
+    // The WAL holds the column write only, not the index writes of the original SET, so replay
+    // redoes them as the SET executor does. Without an update state, NodeTable::update writes the
+    // column and skips every secondary index on it.
+    table.initUpdateState(&clientContext, *updateState);
     table.update(transaction::Transaction::Get(clientContext), *updateState);
 }
 

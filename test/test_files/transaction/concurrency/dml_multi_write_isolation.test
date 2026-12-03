@@ -1,0 +1,313 @@
+-DATASET CSV empty
+--
+
+# Isolation between concurrent write transactions with multi-writes on.
+
+-DEFINE_STATEMENT_BLOCK CREATE_T [
+-STATEMENT CALL debug_enable_multi_writes=true;
+---- ok
+-STATEMENT CREATE NODE TABLE T(id INT64, v INT64, PRIMARY KEY (id));
+---- ok
+-STATEMENT UNWIND range(1, 10) AS i CREATE (:T {id: i, v: i});
+---- ok
+ ]
+
+# conn2's local node and the node the default connection commits afterwards share an offset: the
+# lookup must answer for the committed node (invisible to conn2), not for conn2's own local node.
+-CASE LookupOfConcurrentCommitDoesNotFindOwnLocalNode
+-INSERT_STATEMENT_BLOCK CREATE_T
+-CREATE_CONNECTION conn2
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn2] BEGIN TRANSACTION;
+---- ok
+-STATEMENT CREATE (:T {id: 120, v: 101});
+---- ok
+-STATEMENT [conn2] CREATE (:T {id: 133, v: 105});
+---- ok
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT [conn2] MATCH (n:T {id: 120}) RETURN n.v;
+---- 0
+-STATEMENT [conn2] MATCH (n:T {id: 120}) SET n.v = 999 RETURN n.v;
+---- 0
+-STATEMENT [conn2] MATCH (n:T {id: 120}) DELETE n RETURN count(*);
+---- 1
+0
+-STATEMENT [conn2] MATCH (n:T {id: 133}) RETURN n.v;
+---- 1
+105
+-STATEMENT [conn2] MATCH (n:T) RETURN count(*);
+---- 1
+11
+-STATEMENT [conn2] COMMIT;
+---- ok
+-STATEMENT MATCH (n:T) WHERE n.id >= 100 RETURN n.id, n.v;
+---- 2
+120|101
+133|105
+
+# Several committed nodes past conn2's local offsets: an index lookup once raised "invalid local
+# node offset".
+-CASE IndexLookupOfConcurrentCommitPastOwnLocalNodes
+-INSERT_STATEMENT_BLOCK CREATE_T
+-STATEMENT CREATE ART INDEX t_v FOR (t:T) ON (t.v);
+---- ok
+-CREATE_CONNECTION conn2
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn2] BEGIN TRANSACTION;
+---- ok
+-STATEMENT CREATE (:T {id: 120, v: 101});
+---- ok
+-STATEMENT CREATE (:T {id: 121, v: 102});
+---- ok
+-STATEMENT [conn2] CREATE (:T {id: 133, v: 105});
+---- ok
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT [conn2] MATCH (n:T) WHERE n.v = 102 RETURN n.id;
+---- 0
+-STATEMENT [conn2] MATCH (n:T {id: 121}) RETURN n.v;
+---- 0
+-STATEMENT [conn2] MATCH (n:T) WHERE n.v = 105 RETURN n.id;
+---- 1
+133
+-STATEMENT [conn2] COMMIT;
+---- ok
+-STATEMENT MATCH (n:T) WHERE n.v >= 100 RETURN n.id, n.v;
+---- 3
+120|101
+121|102
+133|105
+
+# A key committed by another transaction after conn2 began is not in conn2's snapshot, so MERGE
+# creates it; the second committer of the key must fail.
+-CASE MergeOfConcurrentlyCommittedKeyFailsAtCommit
+-INSERT_STATEMENT_BLOCK CREATE_T
+-CREATE_CONNECTION conn2
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn2] BEGIN TRANSACTION;
+---- ok
+-STATEMENT CREATE (:T {id: 120, v: 101});
+---- ok
+-STATEMENT [conn2] CREATE (:T {id: 133, v: 105});
+---- ok
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT [conn2] MERGE (n:T {id: 120}) ON MATCH SET n.v = 555 ON CREATE SET n.v = 777 RETURN n.v;
+---- 1
+777
+-STATEMENT [conn2] COMMIT;
+---- error
+Runtime exception: Found duplicated primary key value 120, which violates the uniqueness constraint of the primary key column.
+-STATEMENT MATCH (n:T) WHERE n.id >= 100 RETURN n.id, n.v;
+---- 1
+120|101
+
+-CASE ConcurrentlyCommittedKeyFailsAtCommit
+-INSERT_STATEMENT_BLOCK CREATE_T
+-CREATE_CONNECTION conn2
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn2] BEGIN TRANSACTION;
+---- ok
+-STATEMENT CREATE (:T {id: 120, v: 200});
+---- ok
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT [conn2] CREATE (:T {id: 120, v: 999});
+---- ok
+-STATEMENT [conn2] COMMIT;
+---- error
+Runtime exception: Found duplicated primary key value 120, which violates the uniqueness constraint of the primary key column.
+-STATEMENT MATCH (n:T) RETURN count(*);
+---- 1
+11
+
+# Boundaries: a key the transaction deleted itself, or that a committed transaction deleted, is
+# free; distinct keys of two writers both commit.
+-CASE ConcurrentInsertsOfFreeKeysCommit
+-INSERT_STATEMENT_BLOCK CREATE_T
+-CREATE_CONNECTION conn2
+-STATEMENT MATCH (n:T {id: 7}) DELETE n;
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn2] BEGIN TRANSACTION;
+---- ok
+-STATEMENT CREATE (:T {id: 120, v: 101});
+---- ok
+-STATEMENT [conn2] MATCH (n:T {id: 5}) DELETE n;
+---- ok
+-STATEMENT [conn2] CREATE (:T {id: 5, v: 55});
+---- ok
+-STATEMENT [conn2] CREATE (:T {id: 7, v: 77});
+---- ok
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT [conn2] CREATE (:T {id: 133, v: 105});
+---- ok
+-STATEMENT [conn2] COMMIT;
+---- ok
+-STATEMENT MATCH (n:T) WHERE n.id IN [5, 7, 120, 133] RETURN n.id, n.v;
+---- 4
+5|55
+7|77
+120|101
+133|105
+-STATEMENT MATCH (n:T) RETURN count(*);
+---- 1
+12
+
+# An update and a delete of one row by two concurrent transactions conflict like two updates or
+# two deletes do: the second writer fails, in either order and whether or not the first one has
+# committed yet.
+-CASE SetThenDeleteOfOneNodeConflicts
+-INSERT_STATEMENT_BLOCK CREATE_T
+-CREATE_CONNECTION conn2
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn2] BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (n:T {id: 5}) SET n.v = 100;
+---- ok
+-STATEMENT [conn2] MATCH (n:T {id: 5}) DELETE n;
+---- error
+Runtime exception: Write-write conflict: deleting a row that is updated by another transaction.
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT MATCH (n:T {id: 5}) RETURN n.v;
+---- 1
+100
+
+-CASE SetThenDeleteOfOneNodeConflictsAfterCommit
+-INSERT_STATEMENT_BLOCK CREATE_T
+-CREATE_CONNECTION conn2
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn2] BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (n:T {id: 5}) SET n.v = 100;
+---- ok
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT [conn2] MATCH (n:T {id: 5}) DELETE n;
+---- error
+Runtime exception: Write-write conflict: deleting a row that is updated by another transaction.
+-STATEMENT MATCH (n:T {id: 5}) RETURN n.v;
+---- 1
+100
+
+-CASE DeleteThenSetOfOneNodeConflicts
+-INSERT_STATEMENT_BLOCK CREATE_T
+-CREATE_CONNECTION conn2
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn2] BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (n:T {id: 5}) DELETE n;
+---- ok
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT [conn2] MATCH (n:T {id: 5}) SET n.v = 200;
+---- error
+Runtime exception: Write-write conflict: updating a row that is deleted by another transaction.
+-STATEMENT MATCH (n:T) RETURN count(*);
+---- 1
+9
+
+-CASE DeleteThenSetOfOneNodeConflictsBeforeCommit
+-INSERT_STATEMENT_BLOCK CREATE_T
+-CREATE_CONNECTION conn2
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn2] BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (n:T {id: 5}) DELETE n;
+---- ok
+-STATEMENT [conn2] MATCH (n:T {id: 5}) SET n.v = 200;
+---- error
+Runtime exception: Write-write conflict: updating a row that is deleted by another transaction.
+-STATEMENT ROLLBACK;
+---- ok
+-STATEMENT MATCH (n:T {id: 5}) RETURN n.v;
+---- 1
+5
+
+# A rolled-back or own write is no conflict; neither are writes to other rows.
+-CASE SetAndDeleteWithoutConflict
+-INSERT_STATEMENT_BLOCK CREATE_T
+-CREATE_CONNECTION conn2
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (n:T {id: 5}) SET n.v = 100;
+---- ok
+-STATEMENT ROLLBACK;
+---- ok
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn2] BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (n:T {id: 6}) DELETE n;
+---- ok
+-STATEMENT [conn2] MATCH (n:T {id: 5}) DELETE n;
+---- ok
+-STATEMENT MATCH (n:T {id: 4}) SET n.v = 40;
+---- ok
+-STATEMENT MATCH (n:T {id: 4}) DELETE n;
+---- ok
+-STATEMENT [conn2] MATCH (n:T {id: 7}) SET n.v = 70;
+---- ok
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT [conn2] COMMIT;
+---- ok
+-STATEMENT MATCH (n:T) WHERE n.id >= 4 AND n.id <= 7 RETURN n.id, n.v;
+---- 1
+7|70
+
+-CASE SetThenDeleteOfOneRelConflicts
+-INSERT_STATEMENT_BLOCK CREATE_T
+-STATEMENT CREATE REL TABLE R(FROM T TO T, w INT64);
+---- ok
+-STATEMENT MATCH (a:T), (b:T) WHERE b.id = a.id + 1 CREATE (a)-[:R {w: a.id}]->(b);
+---- ok
+-CREATE_CONNECTION conn2
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn2] BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (:T {id: 5})-[e:R]->(:T {id: 6}) SET e.w = 100;
+---- ok
+-STATEMENT [conn2] MATCH (:T {id: 5})-[e:R]->(:T {id: 6}) DELETE e;
+---- error
+Runtime exception: Write-write conflict: deleting a row that is updated by another transaction.
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT MATCH (:T {id: 5})-[e:R]->(:T {id: 6}) RETURN e.w;
+---- 1
+100
+
+-CASE DeleteThenSetOfOneRelConflicts
+-INSERT_STATEMENT_BLOCK CREATE_T
+-STATEMENT CREATE REL TABLE R(FROM T TO T, w INT64);
+---- ok
+-STATEMENT MATCH (a:T), (b:T) WHERE b.id = a.id + 1 CREATE (a)-[:R {w: a.id}]->(b);
+---- ok
+-CREATE_CONNECTION conn2
+-STATEMENT BEGIN TRANSACTION;
+---- ok
+-STATEMENT [conn2] BEGIN TRANSACTION;
+---- ok
+-STATEMENT MATCH (n:T {id: 5}) DETACH DELETE n;
+---- ok
+-STATEMENT COMMIT;
+---- ok
+-STATEMENT [conn2] MATCH (:T {id: 5})-[e:R]->(:T {id: 6}) SET e.w = 200;
+---- error
+Runtime exception: Write-write conflict: updating a row that is deleted by another transaction.
+-STATEMENT MATCH (a:T)-[e:R]->(b:T) WHERE a.id = 5 OR b.id = 5 RETURN count(e);
+---- 1
+0

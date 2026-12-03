@@ -1,0 +1,87 @@
+-DATASET CSV empty
+
+--
+
+# STARTS WITH, ENDS WITH and CONTAINS compare STRINGs. As in Neo4j, a non-STRING operand makes the
+# predicate NULL; it used to be cast to STRING, so 15 STARTS WITH '1' was true (#216).
+-CASE StringPredicateNonStringOperand
+-STATEMENT RETURN 15 STARTS WITH '1' IS NULL, 15 ENDS WITH '5' IS NULL, 15 CONTAINS '5' IS NULL, 'a' STARTS WITH 1 IS NULL;
+---- 1
+True|True|True|True
+-STATEMENT RETURN 1.5 STARTS WITH '1' IS NULL, true ENDS WITH 'e' IS NULL, [1] CONTAINS '1' IS NULL, {a: 1} CONTAINS 'a' IS NULL, date('2020-01-01') STARTS WITH '2020' IS NULL;
+---- 1
+True|True|True|True|True
+-STATEMENT RETURN typeof(15 STARTS WITH '1'), typeof(15 CONTAINS 5);
+---- 1
+BOOL|BOOL
+-STATEMENT RETURN starts_with(15, '1') IS NULL, ends_with('15', 5) IS NULL, contains(15, 5) IS NULL, prefix(15, '1') IS NULL, suffix(15, '5') IS NULL;
+---- 1
+True|True|True|True|True
+-STATEMENT CREATE NODE TABLE T(id INT64 PRIMARY KEY, s STRING, l STRING[]);
+---- ok
+-STATEMENT CREATE REL TABLE R(FROM T TO T);
+---- ok
+-STATEMENT CREATE (:T {id: 15, s: 'abc', l: ['abc']}), (:T {id: 2, s: 'xbz', l: ['b']}), (:T {id: 3, s: NULL, l: NULL});
+---- ok
+-STATEMENT MATCH (a:T {id: 15}), (b:T {id: 2}) CREATE (a)-[:R]->(b);
+---- ok
+-STATEMENT MATCH (t:T) RETURN t.id, t.id STARTS WITH '1' IS NULL, t.id CONTAINS '5' IS NULL, t.s CONTAINS t.id IS NULL, t.l CONTAINS 'b' IS NULL, t.s CONTAINS 'b' ORDER BY t.id;
+---- 3
+2|True|True|True|True|True
+3|True|True|True|True|
+15|True|True|True|True|True
+# A node, a relationship or a path is not cast to STRING either.
+-STATEMENT MATCH (t:T) RETURN t.id, t STARTS WITH 'a' IS NULL ORDER BY t.id;
+---- 3
+2|True
+3|True
+15|True
+-STATEMENT MATCH p = (a:T)-[r:R]->(b:T) RETURN r CONTAINS 'R' IS NULL, p ENDS WITH ')' IS NULL;
+---- 1
+True|True
+# In a filter, NULL removes the row.
+-STATEMENT MATCH (t:T) WHERE t.id STARTS WITH '1' RETURN t.id;
+---- 0
+-STATEMENT MATCH (t:T) WHERE NOT t.id STARTS WITH '1' RETURN t.id;
+---- 0
+-STATEMENT MATCH (t:T) WHERE t.id STARTS WITH '1' IS NULL RETURN t.id ORDER BY t.id;
+---- 3
+2
+3
+15
+-STATEMENT MATCH (t:T) WHERE t.s CONTAINS 'b' AND t.id ENDS WITH '5' IS NULL RETURN t.id ORDER BY t.id;
+---- 2
+2
+15
+
+# STRING operands are compared as before, and a NULL or an untyped parameter still binds as STRING.
+-CASE StringPredicateStringOperand
+-STATEMENT RETURN 'abc' STARTS WITH 'a', 'abc' ENDS WITH 'c', 'abc' CONTAINS 'b', 'abc' CONTAINS 'z', 'abc' STARTS WITH '';
+---- 1
+True|True|True|False|True
+-STATEMENT RETURN NULL STARTS WITH 'a' IS NULL, 'a' ENDS WITH NULL IS NULL, NULL CONTAINS NULL IS NULL, NULL STARTS WITH 1 IS NULL;
+---- 1
+True|True|True|True
+-STATEMENT RETURN typeof(NULL STARTS WITH 'a');
+---- 1
+BOOL
+-STATEMENT RETURN 'abcdefghijklmnopqrstuvwxyz' STARTS WITH 'abcdefghijklmn', 'abcdefghijklmnopqrstuvwxyz' ENDS WITH 'mnopqrstuvwxyz', 'abcdefghijklmnopqrstuvwxyz' CONTAINS 'ghijklmnopq';
+---- 1
+True|True|True
+-STATEMENT CREATE NODE TABLE T(id INT64 PRIMARY KEY, s STRING);
+---- ok
+-STATEMENT CREATE (:T {id: 1, s: 'abc'}), (:T {id: 2, s: 'xbz'}), (:T {id: 3, s: NULL});
+---- ok
+-STATEMENT MATCH (t:T) WHERE t.s CONTAINS 'b' RETURN t.id ORDER BY t.id;
+---- 2
+1
+2
+-STATEMENT MATCH (t:T) WHERE t.s STARTS WITH 'a' OR t.s ENDS WITH 'z' RETURN t.id ORDER BY t.id;
+---- 2
+1
+2
+-STATEMENT MATCH (t:T) RETURN t.id, CAST(t.id AS STRING) STARTS WITH '1' ORDER BY t.id;
+---- 3
+1|True
+2|False
+3|False

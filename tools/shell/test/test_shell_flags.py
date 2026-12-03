@@ -625,6 +625,37 @@ def test_init(temp_db, init_path, flag) -> None:
     result.check_stdout("marries")
 
 
+def test_non_ascii_paths(tmp_path) -> None:
+    # Paths are UTF-8 throughout RiaGraph. On Windows the shell used to take its arguments in the
+    # ANSI code page, so none of these paths reached the engine intact (RiaGraphDev#225).
+    directory = tmp_path / "dir ü 数据"
+    directory.mkdir()
+    database = str(directory / "db ü.riag")
+    (directory / "rows ü.csv").write_text("42\n", encoding="utf-8")
+    init_file = directory / "init ü.cypher"
+    # The relative COPY source is found through the init file's directory on the search path.
+    init_file.write_text(
+        "CREATE NODE TABLE initialised(id INT64 PRIMARY KEY);\n"
+        'COPY initialised FROM "rows ü.csv";\n',
+        encoding="utf-8",
+    )
+    test = (
+        ShellTest()
+        .add_argument(database)
+        .add_argument("-i")
+        .add_argument(str(init_file))
+        .add_argument("-p")
+        .add_argument(str(directory))
+        .statement("MATCH (n:initialised) RETURN n.id * 2 AS doubled;")
+    )
+    result = test.run()
+    result.check_stdout(f"Opening the database at path: {database} in read-write mode.")
+    result.check_stdout("84")
+    assert os.path.isfile(database)
+    with open(directory / "history.txt", encoding="utf-8") as f:
+        assert f.readline() == "MATCH (n:initialised) RETURN n.id * 2 AS doubled;\n"
+
+
 def test_bad_flag(temp_db) -> None:
     # without database path
     test = ShellTest().add_argument("-a")

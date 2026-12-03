@@ -14,7 +14,7 @@ template<typename RESULT_TYPE>
 struct SumState : public AggregateStateWithNull {
     SumState() { isNull = false; }
 
-    uint32_t getStateSize() const override { return sizeof(*this); }
+    uint32_t getStateSize() const override { return getSizeOf(*this); }
     void writeToVector(common::ValueVector* outputVector, uint64_t pos) override {
         outputVector->setValue(pos, sum);
     }

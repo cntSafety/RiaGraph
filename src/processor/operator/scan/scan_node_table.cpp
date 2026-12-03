@@ -5,6 +5,7 @@
 #include "catalog/namespace_catalog.h"
 #include "common/file_system/virtual_file_system.h"
 #include "common/roaring_mask.h"
+#include "function/schema/namespace_functions.h"
 #include "main/client_context.h"
 #include "processor/execution_context.h"
 #include "storage/buffer_manager/memory_manager.h"
@@ -336,14 +337,18 @@ void ScanNodeTable::initGlobalStateInternal(ExecutionContext* context) {
     // execution (ScanNodeTableSharedState::initialize only accumulates into it).
     progressSharedState->numMorsels = 0;
     progressSharedState->numMorselsScanned = 0;
+    const auto* transaction = transaction::Transaction::Get(*context->clientContext);
     for (auto i = 0u; i < tableInfos.size(); i++) {
-        sharedStates[i]->initialize(transaction::Transaction::Get(*context->clientContext),
-            tableInfos[i].table->ptrCast<NodeTable>(), *progressSharedState,
-            context->clientContext);
-        if (tableInfos[i].namespaceScope) {
-            sharedStates[i]->initializeNamespace(
-                transaction::Transaction::Get(*context->clientContext),
-                *tableInfos[i].namespaceScope);
+        auto& info = tableInfos[i];
+        sharedStates[i]->initialize(transaction, info.table->ptrCast<NodeTable>(),
+            *progressSharedState, context->clientContext);
+        if (info.namespaceScope || !info.namespaceScopeSources.empty()) {
+            // A parameter's names are resolved here, for this execution's value and snapshot.
+            auto scope = info.namespaceScope ? *info.namespaceScope : NamespaceSet{};
+            for (const auto& source : info.namespaceScopeSources) {
+                scope = scope.intersect(source->resolve(transaction));
+            }
+            sharedStates[i]->initializeNamespace(transaction, scope);
         }
     }
 }

@@ -1,3 +1,4 @@
+#include <filesystem>
 #include <memory>
 #include <string>
 
@@ -145,7 +146,8 @@ TEST_P(DropTableReclaimTest, OpenReaderKeepsDroppedTableUntilItEnds) {
     EXPECT_TRUE(storageManager->containsTable(pID));
     EXPECT_TRUE(storageManager->containsTable(knID));
     EXPECT_EQ(count(reader, "MATCH (n:P) RETURN count(*)"), 20);
-    EXPECT_EQ(count(reader, "MATCH (n:P) RETURN sum(n.g)"), 40);
+    // sum() over INT64 is INT128; cast so the helper's INT64 read is well-typed.
+    EXPECT_EQ(count(reader, "MATCH (n:P) RETURN CAST(sum(n.g) AS INT64)"), 40);
     EXPECT_EQ(count(reader, "MATCH ()-[k:KN]->() RETURN count(*)"), 20);
     run(reader, "COMMIT");
     if (!GetParam()) {
@@ -155,6 +157,146 @@ TEST_P(DropTableReclaimTest, OpenReaderKeepsDroppedTableUntilItEnds) {
     EXPECT_FALSE(storageManager->containsTable(knID));
     run(*conn, "CREATE NODE TABLE P(id INT64, name STRING, g INT64, PRIMARY KEY(id))");
     EXPECT_EQ(count(*conn, "MATCH (n:P) RETURN count(*)"), 0);
+}
+
+// The reader guard above keeps a dropped table's storage while a reader from before the DROP is
+// open, but the checkpoint that runs meanwhile already writes a catalog and table metadata
+// without the table. If its free list does not own the table's pages either, a crash before the
+// in-memory reclaim leaves them referenced by nothing: re-creating the table then grew the file
+// by the table's size, for good (RiaGraphDev#294).
+TEST_P(DropTableReclaimTest, CrashAfterCheckpointUnderOpenReaderDoesNotLeakDroppedTable) {
+    if (GetParam()) {
+        GTEST_SKIP();
+    }
+    constexpr auto numRows = 20000;
+    const auto fillBig = [&]() {
+        run(*conn, "CREATE NODE TABLE Big(id INT64, g INT64, s STRING, PRIMARY KEY(id))");
+        run(*conn, "CREATE REL TABLE BigRel(FROM Big TO Big, w INT64)");
+        run(*conn, "CREATE ART INDEX big_g FOR (b:Big) ON (b.g)");
+        run(*conn, std::format("UNWIND range(1, {}) AS i CREATE (:Big {{id: i, g: i % 97, s: "
+                               "'payload-' + cast(i, 'STRING') + '-xxxxxxxxxxxxxxxxxxxxxxxx'}})",
+                       numRows));
+        run(*conn, std::format("UNWIND range(1, {}) AS i MATCH (a:Big {{id: i}}), (b:Big {{id: i "
+                               "+ 1}}) CREATE (a)-[:BigRel {{w: i}}]->(b)",
+                       numRows - 1));
+    };
+    const auto fileSize = [&]() { return std::filesystem::file_size(databasePath); };
+    run(*conn, "CALL auto_checkpoint=false");
+    run(*conn, "CALL force_checkpoint_on_close=false");
+    run(*conn, "CREATE NODE TABLE Keep(id INT64, PRIMARY KEY(id))");
+    run(*conn, "CREATE (:Keep {id: 1})");
+    fillBig();
+    run(*conn, "CHECKPOINT");
+    const auto sizeWithBig = fileSize();
+
+    auto reader = std::make_unique<Connection>(database.get());
+    run(*reader, "BEGIN TRANSACTION READ ONLY");
+    EXPECT_EQ(count(*reader, "MATCH (b:Big) RETURN count(*)"), numRows);
+    run(*conn, "DROP TABLE BigRel");
+    run(*conn, "DROP TABLE Big");
+    run(*conn, "CHECKPOINT");
+    // A second checkpoint under the same reader writes the free list again.
+    run(*conn, "CREATE (:Keep {id: 2})");
+    run(*conn, "CHECKPOINT");
+    // The reader still reads the dropped tables, so their pages were not handed out.
+    EXPECT_EQ(count(*reader, "MATCH (b:Big) RETURN count(*)"), numRows);
+    EXPECT_EQ(count(*reader, "MATCH (b:Big) WHERE b.g = 5 RETURN count(*)"),
+        (numRows - 5) / 97 + 1);
+    EXPECT_EQ(count(*reader, "MATCH (:Big)-[r:BigRel]->(:Big) RETURN count(*)"), numRows - 1);
+    EXPECT_EQ(count(*reader, "MATCH (b:Big {id: 777}) RETURN size(b.s)"), 36);
+
+    // A crash: no closing checkpoint, so the last durable state is the one written above.
+    reader.reset();
+    conn.reset();
+    database.reset();
+    SystemConfig config;
+    config.bufferPoolSize = 32 * 1024 * 1024;
+    config.maxNumThreads = 2;
+    database = std::make_unique<Database>(databasePath, config);
+    conn = std::make_unique<Connection>(database.get());
+    EXPECT_EQ(count(*conn, "MATCH (k:Keep) RETURN count(*)"), 2);
+    run(*conn, "CALL auto_checkpoint=false");
+    fillBig();
+    run(*conn, "CHECKPOINT");
+    EXPECT_EQ(count(*conn, "MATCH (b:Big) RETURN count(*)"), numRows);
+    EXPECT_EQ(count(*conn, "MATCH (:Big)-[r:BigRel]->(:Big) RETURN count(*)"), numRows - 1);
+    // The same tables fit where the dropped ones were. A leak doubles the file.
+    EXPECT_LE(fileSize(), sizeWithBig + sizeWithBig / 4)
+        << "with the tables " << sizeWithBig << ", after crash and re-create " << fileSize();
+}
+
+// A CHECKPOINT that rewrites a relationship table while a reader from before the rewrite is open
+// keeps the old CSR groups for that reader and frees their pages only when the reader is gone.
+// The image it writes no longer refers to those pages, so its free list has to own them, or a
+// crash while the reader is open leaves them referenced by nothing: every later rewrite then
+// needed a new copy of the table, for good (RiaGraphDev#337).
+TEST_P(DropTableReclaimTest, CrashAfterRelRewriteUnderOpenReaderDoesNotLeakOldPages) {
+    if (GetParam()) {
+        GTEST_SKIP();
+    }
+    constexpr auto numNodes = 2000;
+    constexpr auto numRels = 20000;
+    const auto rewrite = [&](int round) {
+        run(*conn, "MATCH ()-[e:E]->() DELETE e");
+        run(*conn, std::format("UNWIND range(1, {}) AS i MATCH (a:N {{id: i % {}}}), (b:N {{id: (i "
+                               "* 7) % {}}}) CREATE (a)-[:E {{w: i + {}, s: 'payload-' + cast(i, "
+                               "'STRING') + '-xxxxxxxxxxxxxxxxxxxxxxxx'}}]->(b)",
+                       numRels, numNodes, numNodes, round));
+        run(*conn, "CHECKPOINT");
+    };
+    const auto weightSum = [&](Connection& connection) {
+        return count(connection, "MATCH ()-[e:E]->() RETURN cast(sum(e.w), 'INT64')");
+    };
+    // Sum of i + round over 1..numRels.
+    const auto expectedSum = [&](int round) {
+        return int64_t{numRels} * (numRels + 1) / 2 + int64_t{numRels} * round;
+    };
+    const auto fileSize = [&]() { return std::filesystem::file_size(databasePath); };
+    run(*conn, "CALL auto_checkpoint=false");
+    run(*conn, "CALL force_checkpoint_on_close=false");
+    run(*conn, "CREATE NODE TABLE N(id INT64, PRIMARY KEY(id))");
+    run(*conn, "CREATE REL TABLE E(FROM N TO N, w INT64, s STRING)");
+    run(*conn, std::format("UNWIND range(0, {}) AS i CREATE (:N {{id: i}})", numNodes - 1));
+    rewrite(0);
+    const auto sizeWithOneCopy = fileSize();
+    // Without a reader every rewrite reuses the pages the one before it freed.
+    rewrite(1);
+    rewrite(2);
+    const auto steadySize = fileSize();
+    const auto copySize = steadySize - sizeWithOneCopy;
+
+    auto reader = std::make_unique<Connection>(database.get());
+    run(*reader, "BEGIN TRANSACTION READ ONLY");
+    EXPECT_EQ(weightSum(*reader), expectedSum(2));
+    rewrite(3);
+    // A second pinned checkpoint writes the free list again.
+    run(*conn, "CREATE (:N {id: 100000})");
+    run(*conn, "CHECKPOINT");
+    // The reader still reads the old groups, so their pages were not handed out.
+    EXPECT_EQ(weightSum(*reader), expectedSum(2));
+    EXPECT_EQ(count(*reader, "MATCH ()-[e:E]->() RETURN count(*)"), numRels);
+    EXPECT_EQ(weightSum(*conn), expectedSum(3));
+
+    // A crash: no closing checkpoint, so the last durable state is the one written above.
+    reader.reset();
+    conn.reset();
+    database.reset();
+    SystemConfig config;
+    config.bufferPoolSize = 32 * 1024 * 1024;
+    config.maxNumThreads = 2;
+    database = std::make_unique<Database>(databasePath, config);
+    conn = std::make_unique<Connection>(database.get());
+    run(*conn, "CALL auto_checkpoint=false");
+    EXPECT_EQ(weightSum(*conn), expectedSum(3));
+    rewrite(4);
+    rewrite(5);
+    EXPECT_EQ(weightSum(*conn), expectedSum(5));
+    EXPECT_EQ(count(*conn, "MATCH ()-[e:E]->() RETURN count(*)"), numRels);
+    // The old groups' pages are free again, so the rewrites fit where the copies were. A leak
+    // keeps one more copy of the table in the file.
+    EXPECT_LE(fileSize(), steadySize + copySize / 2)
+        << "one copy " << sizeWithOneCopy << ", steady " << steadySize << ", after crash "
+        << fileSize();
 }
 
 INSTANTIATE_TEST_SUITE_P(DropTableReclaim, DropTableReclaimTest, ::testing::Values(false, true),

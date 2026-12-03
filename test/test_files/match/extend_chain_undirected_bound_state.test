@@ -8,7 +8,8 @@
 # not rewritten when extend t returns its next batch (t's other direction). The undirected
 # (multi-direction) rel scan flattened that chunk in place and never handed it back, so it read
 # only the last b for every later batch of t. Issue #92: 15 matches, 11 with an always-true WHERE.
-# Expected counts are brute-force walk counts (an undirected hop matches each edge both ways).
+# Expected counts are brute-force walk counts (an undirected hop matches each edge both ways, a
+# self-loop once, #188).
 -CASE Issue92MixedDirectionThreeHop
 -STATEMENT CREATE NODE TABLE N(id INT64, PRIMARY KEY(id));
 ---- ok
@@ -186,13 +187,13 @@
 192
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)-[r1:T]->(c:N)-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-309
+237
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)-[r1:T]->(c:N)-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-309
+237
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)-[r1:T]->(c:N)-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-309
+237
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)<-[r1:T]-(c:N)-[r2:T]->(d:N) RETURN count(*);
 ---- 1
 457
@@ -213,40 +214,40 @@
 192
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)<-[r1:T]-(c:N)-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-649
+487
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)<-[r1:T]-(c:N)-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-649
+487
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)<-[r1:T]-(c:N)-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-649
+487
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)-[r1:T]-(c:N)-[r2:T]->(d:N) RETURN count(*);
 ---- 1
-574
+457
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)-[r1:T]-(c:N)-[r2:T]->(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-574
+457
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)-[r1:T]-(c:N)-[r2:T]->(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-574
+457
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)-[r1:T]-(c:N)<-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-384
+282
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)-[r1:T]-(c:N)<-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-384
+282
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)-[r1:T]-(c:N)<-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-384
+282
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-958
+577
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-958
+577
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-958
+577
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]->(c:N)-[r2:T]->(d:N) RETURN count(*);
 ---- 1
 249
@@ -267,13 +268,13 @@
 457
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]->(c:N)-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-706
+577
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]->(c:N)-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-706
+577
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]->(c:N)-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-706
+577
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)<-[r1:T]-(c:N)-[r2:T]->(d:N) RETURN count(*);
 ---- 1
 249
@@ -294,134 +295,134 @@
 117
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)<-[r1:T]-(c:N)-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-366
+267
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)<-[r1:T]-(c:N)-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-366
+267
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)<-[r1:T]-(c:N)-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-366
+267
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]->(d:N) RETURN count(*);
 ---- 1
-498
+279
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]->(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-498
+279
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]->(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-498
+279
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]-(c:N)<-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-574
+457
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]-(c:N)<-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-574
+457
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]-(c:N)<-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-574
+457
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-1072
+607
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-1072
+607
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-1072
+607
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]->(c:N)-[r2:T]->(d:N) RETURN count(*);
 ---- 1
-366
+267
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]->(c:N)-[r2:T]->(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-366
+267
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]->(c:N)-[r2:T]->(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-366
+267
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]->(c:N)<-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-649
+487
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]->(c:N)<-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-649
+487
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]->(c:N)<-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-649
+487
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]->(c:N)-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-1015
+607
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]->(c:N)-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-1015
+607
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]->(c:N)-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-1015
+607
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)<-[r1:T]-(c:N)-[r2:T]->(d:N) RETURN count(*);
 ---- 1
-706
+577
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)<-[r1:T]-(c:N)-[r2:T]->(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-706
+577
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)<-[r1:T]-(c:N)-[r2:T]->(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-706
+577
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)<-[r1:T]-(c:N)<-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-309
+237
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)<-[r1:T]-(c:N)<-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-309
+237
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)<-[r1:T]-(c:N)<-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-309
+237
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)<-[r1:T]-(c:N)-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-1015
+607
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)<-[r1:T]-(c:N)-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-1015
+607
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)<-[r1:T]-(c:N)-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-1015
+607
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]->(d:N) RETURN count(*);
 ---- 1
-1072
+607
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]->(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-1072
+607
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]->(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-1072
+607
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)<-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-958
+577
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)<-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-958
+577
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)<-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-958
+577
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-2030
+947
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-2030
+947
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-2030
+947
 -LOG FourHopUndirectedInMemory
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N)-[r3:T]-(e:N) RETURN count(*);
 ---- 1
-16956
+6066
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N)-[r3:T]-(e:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-16956
+6066
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N)-[r3:T]-(e:N) WHERE r2.w >= 0 RETURN count(*);
 ---- 1
-16956
+6066
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N)-[r3:T]-(e:N) WHERE c.id >= 0 AND d.id >= 0 RETURN count(*);
 ---- 1
-16956
+6066
 -STATEMENT CHECKPOINT;
 ---- ok
 -LOG ThreeHopAfterCheckpoint
@@ -445,13 +446,13 @@
 192
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)-[r1:T]->(c:N)-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-309
+237
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)-[r1:T]->(c:N)-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-309
+237
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)-[r1:T]->(c:N)-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-309
+237
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)<-[r1:T]-(c:N)-[r2:T]->(d:N) RETURN count(*);
 ---- 1
 457
@@ -472,40 +473,40 @@
 192
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)<-[r1:T]-(c:N)-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-649
+487
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)<-[r1:T]-(c:N)-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-649
+487
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)<-[r1:T]-(c:N)-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-649
+487
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)-[r1:T]-(c:N)-[r2:T]->(d:N) RETURN count(*);
 ---- 1
-574
+457
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)-[r1:T]-(c:N)-[r2:T]->(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-574
+457
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)-[r1:T]-(c:N)-[r2:T]->(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-574
+457
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)-[r1:T]-(c:N)<-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-384
+282
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)-[r1:T]-(c:N)<-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-384
+282
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)-[r1:T]-(c:N)<-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-384
+282
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-958
+577
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-958
+577
 -STATEMENT MATCH (a:N)-[r0:T]->(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-958
+577
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]->(c:N)-[r2:T]->(d:N) RETURN count(*);
 ---- 1
 249
@@ -526,13 +527,13 @@
 457
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]->(c:N)-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-706
+577
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]->(c:N)-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-706
+577
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]->(c:N)-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-706
+577
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)<-[r1:T]-(c:N)-[r2:T]->(d:N) RETURN count(*);
 ---- 1
 249
@@ -553,132 +554,132 @@
 117
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)<-[r1:T]-(c:N)-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-366
+267
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)<-[r1:T]-(c:N)-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-366
+267
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)<-[r1:T]-(c:N)-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-366
+267
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]->(d:N) RETURN count(*);
 ---- 1
-498
+279
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]->(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-498
+279
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]->(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-498
+279
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]-(c:N)<-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-574
+457
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]-(c:N)<-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-574
+457
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]-(c:N)<-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-574
+457
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-1072
+607
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-1072
+607
 -STATEMENT MATCH (a:N)<-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-1072
+607
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]->(c:N)-[r2:T]->(d:N) RETURN count(*);
 ---- 1
-366
+267
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]->(c:N)-[r2:T]->(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-366
+267
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]->(c:N)-[r2:T]->(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-366
+267
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]->(c:N)<-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-649
+487
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]->(c:N)<-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-649
+487
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]->(c:N)<-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-649
+487
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]->(c:N)-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-1015
+607
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]->(c:N)-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-1015
+607
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]->(c:N)-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-1015
+607
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)<-[r1:T]-(c:N)-[r2:T]->(d:N) RETURN count(*);
 ---- 1
-706
+577
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)<-[r1:T]-(c:N)-[r2:T]->(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-706
+577
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)<-[r1:T]-(c:N)-[r2:T]->(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-706
+577
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)<-[r1:T]-(c:N)<-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-309
+237
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)<-[r1:T]-(c:N)<-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-309
+237
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)<-[r1:T]-(c:N)<-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-309
+237
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)<-[r1:T]-(c:N)-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-1015
+607
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)<-[r1:T]-(c:N)-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-1015
+607
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)<-[r1:T]-(c:N)-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-1015
+607
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]->(d:N) RETURN count(*);
 ---- 1
-1072
+607
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]->(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-1072
+607
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]->(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-1072
+607
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)<-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-958
+577
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)<-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-958
+577
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)<-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-958
+577
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N) RETURN count(*);
 ---- 1
-2030
+947
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-2030
+947
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N) WHERE c.id >= 0 RETURN count(*);
 ---- 1
-2030
+947
 -LOG FourHopUndirectedAfterCheckpoint
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N)-[r3:T]-(e:N) RETURN count(*);
 ---- 1
-16956
+6066
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N)-[r3:T]-(e:N) WHERE r1.w >= 0 RETURN count(*);
 ---- 1
-16956
+6066
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N)-[r3:T]-(e:N) WHERE r2.w >= 0 RETURN count(*);
 ---- 1
-16956
+6066
 -STATEMENT MATCH (a:N)-[r0:T]-(b:N)-[r1:T]-(c:N)-[r2:T]-(d:N)-[r3:T]-(e:N) WHERE c.id >= 0 AND d.id >= 0 RETURN count(*);
 ---- 1
-16956
+6066
 

@@ -655,18 +655,24 @@ std::unique_ptr<VersionInfo> NodeGroup::checkpointVersionInfo(const UniqLock& lo
         if (chunkedGroup->hasVersionInfo()) {
             // TODO(Guodong): Optimize the for loop here to directly acess the version info.
             for (auto i = 0u; i < chunkedGroup->getNumRows(); i++) {
-                if (chunkedGroup->isDeleted(transaction, i)) {
+                const auto isDeleted = chunkedGroup->isDeleted(transaction, i);
+                if (isDeleted) {
                     checkpointVersionInfo->delete_(transaction->getID(), currRow + i);
-                    if (retain) {
-                        const auto deleteTS = chunkedGroup->getDeleteCommitTS(i);
-                        if (deleteTS != INVALID_TRANSACTION && deleteTS >= retentionHorizon) {
-                            checkpointVersionInfo->stampDeleteCommitTS(currRow + i, deleteTS);
-                        }
-                    }
-                } else if (retain) {
-                    const auto insertTS = chunkedGroup->getInsertCommitTS(i);
-                    if (insertTS != INVALID_TRANSACTION && insertTS >= retentionHorizon) {
-                        checkpointVersionInfo->stampInsertCommitTS(currRow + i, insertTS);
+                }
+                if (!retain) {
+                    continue;
+                }
+                // A deleted row keeps its insert stamp as well as its delete stamp. A row
+                // inserted and deleted after an open reader began would otherwise read as
+                // inserted before every reader and deleted after this one: visible to it.
+                const auto insertTS = chunkedGroup->getInsertCommitTS(i);
+                if (insertTS != INVALID_TRANSACTION && insertTS >= retentionHorizon) {
+                    checkpointVersionInfo->stampInsertCommitTS(currRow + i, insertTS);
+                }
+                if (isDeleted) {
+                    const auto deleteTS = chunkedGroup->getDeleteCommitTS(i);
+                    if (deleteTS != INVALID_TRANSACTION && deleteTS >= retentionHorizon) {
+                        checkpointVersionInfo->stampDeleteCommitTS(currRow + i, deleteTS);
                     }
                 }
             }

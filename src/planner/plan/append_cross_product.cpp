@@ -29,10 +29,15 @@ void Planner::appendAccOptionalCrossProduct(std::shared_ptr<Expression> mark,
 
 void Planner::appendCrossProduct(AccumulateType accumulateType, std::shared_ptr<Expression> mark,
     const LogicalPlan& probePlan, const LogicalPlan& buildPlan, LogicalPlan& resultPlan) {
+    // The build side is materialized: give it a column if it has none, or it keeps no row and the
+    // cross product returns nothing. A write or an ASSERT before a MATCH puts the plan so far on
+    // the build side, see planRegularMatch.
+    auto build = buildPlan.copy();
+    appendPlaceholderIfScopeIsEmpty(build);
     auto crossProduct = make_shared<LogicalCrossProduct>(accumulateType, mark,
-        probePlan.getLastOperator(), buildPlan.getLastOperator(),
+        probePlan.getLastOperator(), build.getLastOperator(),
         cardinalityEstimator.estimateCrossProduct(probePlan.getLastOperatorRef(),
-            buildPlan.getLastOperatorRef()));
+            build.getLastOperatorRef()));
     crossProduct->computeFactorizedSchema();
     // update cost
     resultPlan.setCost(probePlan.getCardinality() + buildPlan.getCardinality());

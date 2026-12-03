@@ -45,14 +45,6 @@ std::vector<std::string> getColumnNames(const expression_vector& exprs,
     return columnNames;
 }
 
-static void validateOrderByFollowedBySkipOrLimitInWithClause(
-    const BoundProjectionBody& boundProjectionBody) {
-    auto hasSkipOrLimit = boundProjectionBody.hasSkip() || boundProjectionBody.hasLimit();
-    if (boundProjectionBody.hasOrderByExpressions() && !hasSkipOrLimit) {
-        throw BinderException("In WITH clause, ORDER BY must be followed by SKIP or LIMIT.");
-    }
-}
-
 BoundWithClause Binder::bindWithClause(const WithClause& withClause) {
     auto projectionBody = withClause.getProjectionBody();
     auto projectionList = bindProjectionList(*projectionBody);
@@ -65,8 +57,9 @@ BoundWithClause Binder::bindWithClause(const WithClause& withClause) {
     }
     auto columnNames = getColumnNames(projectionExprs, aliases);
     validateColumnNamesAreUnique(columnNames);
+    // ORDER BY needs no SKIP or LIMIT here (#222): the sorted rows are scanned by one thread, so
+    // the order reaches what follows, e.g. collect() in WITH x ORDER BY x RETURN collect(x).
     auto boundProjectionBody = bindProjectionBody(*projectionBody, projectionList);
-    validateOrderByFollowedBySkipOrLimitInWithClause(boundProjectionBody);
     // Update scope
     scope.clear();
     for (auto i = 0u; i < projectionExprs.size(); ++i) {
@@ -344,7 +337,15 @@ BoundProjectionBody Binder::bindProjectionBody(const parser::ProjectionBody& pro
             orderByExprs = bindOrderByExpressions(projectionBody.getOrderByExpressions());
             expressionBinder.config.bindOrderByAfterAggregate = false;
         } else {
-            addToScope(aliases, projectionExprs);
+            // The variables before the projection stay in scope, and the aliases are added. An
+            // unaliased item (RETURN n.id) has no name: under the empty name, which is the name of
+            // an anonymous pattern, ()-[:E]->() in a subquery of ORDER BY bound to that item
+            // instead of a new node or relationship (cntSafety/RiaGraph#332).
+            for (auto i = 0u; i < projectionExprs.size(); ++i) {
+                if (!aliases[i].empty()) {
+                    addToScope(aliases[i], projectionExprs[i]);
+                }
+            }
             orderByExprs = bindOrderByExpressions(projectionBody.getOrderByExpressions());
         }
         boundProjectionBody.setOrderByExpressions(std::move(orderByExprs),

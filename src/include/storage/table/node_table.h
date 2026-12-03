@@ -9,6 +9,7 @@
 
 #include "common/namespace_set.h"
 #include "common/types/types.h"
+#include "storage/index/art_index.h"
 #include "storage/index/hash_index.h"
 #include "storage/predicate/column_predicate.h"
 #include "storage/table/node_group_collection.h"
@@ -160,6 +161,10 @@ public:
         common::offset_t offset) const;
     virtual bool isVisibleNoLock(const transaction::Transaction* transaction,
         common::offset_t offset) const;
+    // Visibility of a committed row, never resolved in local storage: for offsets that a committed
+    // index or a scan of the committed node groups yields (see the definition).
+    bool isCommittedVisibleNoLock(const transaction::Transaction* transaction,
+        common::offset_t offset) const;
 
     virtual bool lookupPK(const transaction::Transaction* transaction,
         common::ValueVector* keyVector, uint64_t vectorPos, common::offset_t& result) const;
@@ -281,13 +286,15 @@ private:
         common::ValueVector* pkVector) const;
 
     visible_func getVisibleFunc(const transaction::Transaction* transaction) const;
+    bool holdsCommittedKey(const transaction::Transaction& latest, common::offset_t offset) const;
     common::DataChunk constructDataChunkForColumns(
         const std::vector<common::column_id_t>& columnIDs) const;
     bool scanPKColumn(const transaction::Transaction* transaction, const common::Value& keyToLookup,
         std::vector<ColumnPredicateSet> columnPredicateSets, common::offset_t& result) const;
+    // Scans as the context's transaction unless `transaction` is given.
     void scanIndexColumns(main::ClientContext* context, IndexScanHelper& scanHelper,
-        const NodeGroupCollection& nodeGroups_,
-        std::optional<uint64_t> queryID = std::nullopt) const;
+        const NodeGroupCollection& nodeGroups_, std::optional<uint64_t> queryID = std::nullopt,
+        transaction::Transaction* transaction = nullptr) const;
 
 private:
     // Guards the `columns` vector: checkpoint's column vacuum swaps it and ALTER TABLE ADD grows
@@ -303,17 +310,59 @@ private:
     NodeTableVersionRecordHandler versionRecordHandler;
     catalog::Catalog* namespaceOwner;
     NamespacePrimaryKeyIndex* namespacePKIndex = nullptr;
-    // ART secondary indexes are changed in place by DELETE (erase) and SET (re-key), not through
-    // the undo buffer. Per write transaction, the rows whose entries it changed this way, so its
-    // rollback can rebuild them from the restored rows (see trackSecondaryIndexChange).
-    std::mutex secondaryIndexChangesMtx;
-    std::unordered_map<common::transaction_t, std::shared_ptr<std::vector<common::offset_t>>>
-        secondaryIndexChanges;
+    // An ART secondary index keeps a row's entries when a SET or DELETE changes it, so that the
+    // snapshots that predate the change still find the row by its old value; a lookup re-checks
+    // the value against its own snapshot (see ArtPrimaryKeyIndex::update). Per open write
+    // transaction, the rows it changed this way. When it ends they move to
+    // `staleSecondaryIndexRows`, with the timestamp from which on every snapshot sees what the
+    // rows hold now, and their other entries are removed once every open transaction began at or
+    // after it (see trackSecondaryIndexChange).
+    //
+    // Each row carries the keys its entries can have (per indexed column: the one it held before
+    // the transaction's first change, and the one of every SET), so the cleanup erases exactly
+    // those entries and costs what the transaction changed, not a pass over the index. A
+    // transaction that changes more rows than `cleansByKey` allows stops recording keys; its rows
+    // are cleaned by one pass over each index, which is cheaper per row from there on.
+    struct SecondaryIndexRowKeys {
+        // An empty key stands for NULL: the row has no entry for it, but its column has been read.
+        std::vector<std::pair<common::column_id_t, ArtKey>> keys;
 
+        bool hasKeyOf(common::column_id_t columnID) const;
+    };
+    struct SecondaryIndexChanges {
+        // The rows are in `rows` while their keys are recorded, in `rowsWithoutKeys` (where a row
+        // can repeat) from then on.
+        std::unordered_map<common::offset_t, SecondaryIndexRowKeys> rows;
+        std::vector<common::offset_t> rowsWithoutKeys;
+        bool keysKnown = true;
+    };
+    struct StaleSecondaryIndexRow {
+        common::transaction_t staleFrom = 0;
+        bool keysKnown = true;
+        SecondaryIndexRowKeys keys;
+    };
+    std::mutex secondaryIndexChangesMtx;
+    std::unordered_map<common::transaction_t, std::shared_ptr<SecondaryIndexChanges>>
+        secondaryIndexChanges;
+    std::unordered_map<common::offset_t, StaleSecondaryIndexRow> staleSecondaryIndexRows;
+
+    // Whether `numRows` changed rows are cleaned by their recorded keys or by a pass over the
+    // index.
+    bool cleansByKey(uint64_t numRows) const;
+    // The ART key of the value that committed row `offset` holds in `columnID` for `transaction`;
+    // empty if it is NULL or the transaction does not see the row.
+    ArtKey readIndexKey(transaction::Transaction* transaction, common::column_id_t columnID,
+        common::offset_t offset) const;
+    // `newKey` is the key of the entry a SET is about to add for `columnID`, empty for a DELETE
+    // or a SET to NULL.
     void trackSecondaryIndexChange(transaction::Transaction* transaction,
-        common::offset_t nodeOffset);
-    void restoreSecondaryIndexEntries(transaction::Transaction& transaction,
-        const std::vector<common::offset_t>& offsets);
+        common::offset_t nodeOffset, common::column_id_t columnID, ArtKey newKey);
+    void settleSecondaryIndexChanges(transaction::Transaction& transaction, bool committed);
+    bool removeStaleSecondaryIndexEntriesNoLock(main::ClientContext* context,
+        common::transaction_t horizon);
+    void lookupIndexInLocalStorage(const transaction::Transaction* transaction, Index& index,
+        common::ValueVector* keyVector, uint64_t keyPos,
+        std::vector<common::offset_t>& results) const;
 
 public:
     catalog::Catalog* getOwningCatalog() const { return namespaceOwner; }

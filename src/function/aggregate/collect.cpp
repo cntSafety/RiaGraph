@@ -51,7 +51,7 @@ struct CollectListElement {
 
 struct CollectState : public AggregateStateWithNull {
     CollectState() = default;
-    uint32_t getStateSize() const override { return sizeof(*this); }
+    uint32_t getStateSize() const override { return getSizeOf(*this); }
     void writeToVector(common::ValueVector* outputVector, uint64_t pos) override;
 
     void appendElement(ValueVector* input, uint32_t pos, InMemOverflowBuffer* overflowBuffer);

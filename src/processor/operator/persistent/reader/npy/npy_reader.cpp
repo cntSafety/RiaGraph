@@ -128,7 +128,9 @@ void NpyReader::parseHeader() {
     }
     // The next 2 bytes form a little-endian unsigned short int: the length of
     // the header data HEADER_LEN.
-    auto headerLength = *(unsigned short int*)(minorVersion + 1);
+    // The field sits at byte 8 of the file and need not be aligned in the buffer holding it.
+    unsigned short int headerLength = 0;
+    memcpy(&headerLength, minorVersion + 1, sizeof(headerLength));
     if (!isLittleEndian()) {
         headerLength = ((headerLength & 0xff00) >> 8) | ((headerLength & 0x00ff) << 8);
     }

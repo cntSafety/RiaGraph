@@ -1,0 +1,86 @@
+-DATASET CSV empty
+
+--
+
+# The nodes of a path share one type, and so do its rels. A property that two of their tables
+# declare with different types got the first type the binder saw. The values of the other table
+# were then copied raw into it: INT64 ids read as STRING bytes, and RUNTIME_CHECKS asserted in
+# PathExpressionEvaluator::copyFieldVectors (#245). The field now gets the combined type, as the
+# property of a multi-label node does, and the other values are cast to it.
+
+-CASE PathPropertyTypeAcrossTables
+-STATEMENT CREATE NODE TABLE A(id INT64, s STRING, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE R(FROM A TO A);
+---- ok
+-STATEMENT CREATE (:A {id: 1, s: 'x'}), (:A {id: 2, s: 'y'});
+---- ok
+-STATEMENT MATCH (a:A), (b:A) WHERE a.id = 1 AND b.id = 2 CREATE (a)-[:R]->(b);
+---- ok
+-LOG BeforeTheOtherTable
+-STATEMENT MATCH r = ()-[*1..2]-() RETURN properties(nodes(r), 'id');
+---- 4
+[1,2,1]
+[1,2]
+[2,1,2]
+[2,1]
+-STATEMENT CREATE NODE TABLE V(id STRING, PRIMARY KEY(id));
+---- ok
+-LOG RecursiveWithAnEmptyTableOfAnotherType
+-STATEMENT MATCH r = ()-[*1..2]-() RETURN properties(nodes(r), 'id'), properties(nodes(r), 's');
+---- 4
+[1,2,1]|[x,y,x]
+[1,2]|[x,y]
+[2,1,2]|[y,x,y]
+[2,1]|[y,x]
+-STATEMENT MATCH r = ()-[*1..2]-() RETURN r;
+---- 4
+{_NODES: [{_ID: 0:0, _LABEL: A, id: 1, s: x},{_ID: 0:1, _LABEL: A, id: 2, s: y},{_ID: 0:0, _LABEL: A, id: 1, s: x}], _RELS: [(0:0)-{_LABEL: R, _ID: 1:0}->(0:1),(0:0)-{_LABEL: R, _ID: 1:0}->(0:1)]}
+{_NODES: [{_ID: 0:0, _LABEL: A, id: 1, s: x},{_ID: 0:1, _LABEL: A, id: 2, s: y}], _RELS: [(0:0)-{_LABEL: R, _ID: 1:0}->(0:1)]}
+{_NODES: [{_ID: 0:1, _LABEL: A, id: 2, s: y},{_ID: 0:0, _LABEL: A, id: 1, s: x},{_ID: 0:1, _LABEL: A, id: 2, s: y}], _RELS: [(0:0)-{_LABEL: R, _ID: 1:0}->(0:1),(0:0)-{_LABEL: R, _ID: 1:0}->(0:1)]}
+{_NODES: [{_ID: 0:1, _LABEL: A, id: 2, s: y},{_ID: 0:0, _LABEL: A, id: 1, s: x}], _RELS: [(0:0)-{_LABEL: R, _ID: 1:0}->(0:1)]}
+-LOG SingleHop
+-STATEMENT MATCH r = ()-[]-() RETURN properties(nodes(r), 'id');
+---- 2
+[1,2]
+[2,1]
+-LOG TypedEndpoints
+-STATEMENT MATCH r = (a:A)-[*1..2]-(b:A) RETURN properties(nodes(r), 'id');
+---- 4
+[1,2,1]
+[1,2]
+[2,1,2]
+[2,1]
+
+# Endpoints of different tables, so the path's nodes really mix the two types: the INT64 ids are cast
+# to STRING, the combined type, as `MATCH (n) RETURN n.id` already does.
+-CASE PathPropertyTypeMixedEndpoints
+-STATEMENT CREATE NODE TABLE A(id INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE NODE TABLE B(id STRING, w DOUBLE, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE NODE TABLE C(id INT32, w INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT CREATE REL TABLE R(FROM A TO B, FROM B TO C, FROM A TO C, v INT64);
+---- ok
+-STATEMENT CREATE REL TABLE S(FROM A TO B, v STRING);
+---- ok
+-STATEMENT CREATE (a:A {id: 140737488355328})-[:R {v: 7}]->(b:B {id: 'b', w: 1.5})-[:R {v: 8}]->(c:C {id: 3, w: 9}), (a)-[:S {v: 's'}]->(b);
+---- ok
+-STATEMENT MATCH r = (a:A)-[:R*2..2]->(c:C) RETURN properties(nodes(r), 'id'), properties(nodes(r), 'w');
+---- 1
+[140737488355328,b,3]|[,1.500000,9.000000]
+-STATEMENT MATCH r = (a:A)-[:R]->(b:B)-[:R]->(c:C) RETURN properties(nodes(r), 'id'), properties(nodes(r), 'w');
+---- 1
+[140737488355328,b,3]|[,1.500000,9.000000]
+-LOG RelPropertyOfTwoTypes
+-STATEMENT MATCH r = (a:A)-[e]->(b:B) RETURN properties(rels(r), 'v') ORDER BY properties(rels(r), 'v')[1];
+---- 2
+[7]
+[s]
+-STATEMENT MATCH r = (a:A)-[:S]->(b:B)-[:R]->(c:C) RETURN properties(rels(r), 'v');
+---- 1
+[s,8]
+-STATEMENT MATCH r = (a:A)-[:S]->(b:B)-[:R*1..1]->(c:C) RETURN properties(rels(r), 'v');
+---- 1
+[s,8]

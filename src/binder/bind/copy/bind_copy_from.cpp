@@ -68,6 +68,9 @@ std::unique_ptr<BoundStatement> Binder::bindLegacyCopyRelGroupFrom(const Stateme
 
 std::unique_ptr<BoundStatement> Binder::bindCopyFromClause(const Statement& statement) {
     auto& copyStatement = statement.constCast<CopyFrom>();
+    if (copyStatement.namespaceSelector && copyStatement.namespaceSelector->isParameter()) {
+        bindNamespaceSelector(*copyStatement.namespaceSelector); // Throws: not supported here.
+    }
     prepareNamespaceWrites(copyStatement.namespaceSelector, {}, false);
     if (!namespaceWriteDefault) {
         throw BinderException(

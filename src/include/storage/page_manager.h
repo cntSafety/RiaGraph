@@ -34,6 +34,12 @@ public:
     PageRange allocatePageRange(common::page_idx_t numPages) override;
     void freePageRange(PageRange block) override;
     void freeImmediatelyRewritablePageRange(FileHandle* fileHandle, PageRange block);
+    // See FreeSpaceManager::setDeferredFreePages.
+    void setDeferredFreePageRanges(std::vector<PageRange> ranges);
+    // See FreeSpaceManager::addHeldFreePages / releaseHeldFreePages.
+    void holdFreedPageRange(PageRange block) override;
+    void releaseHeldPageRange(PageRange block) override;
+    bool revokeFreedPageRange(PageRange block) override;
 
     // The page manager must first allocate space for itself so that its serialized version also
     // tracks the pages allocated itself
@@ -42,7 +48,6 @@ public:
     void serialize(common::Serializer& serializer);
     void deserialize(common::Deserializer& deSer);
     void finalizeCheckpoint();
-    void rollbackCheckpoint() { freeSpaceManager->rollbackCheckpoint(); }
 
     common::row_idx_t getNumFreeEntries() const { return freeSpaceManager->getNumEntries(); }
     std::vector<PageRange> getFreeEntries(common::row_idx_t startOffset,

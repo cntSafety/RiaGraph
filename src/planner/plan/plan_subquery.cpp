@@ -13,6 +13,7 @@
 #include "common/exception/runtime.h"
 #include "function/aggregate/count.h"
 #include "function/list/vector_list_functions.h"
+#include "function/schema/namespace_functions.h"
 #include "main/client_context.h"
 #include "planner/operator/factorization/flatten_resolver.h"
 #include "planner/operator/logical_accumulate.h"
@@ -40,14 +41,16 @@ static expression_vector getDependentExprs(std::shared_ptr<Expression> expr, con
     return analyzer.getDependentExprs();
 }
 
+// A LOCAL primary key is unique in one namespace only, so it serves as a lookup key just where
+// the operator probes per namespace (allowLocalKey).
 static bool isNodePrimaryKey(const Expression& expression, const NodeExpression& node,
-    table_id_t tableID) {
+    table_id_t tableID, bool allowLocalKey = false) {
     if (expression.expressionType != ExpressionType::PROPERTY) {
         return false;
     }
     auto& property = expression.constCast<PropertyExpression>();
     return property.getVariableName() == node.getInternalID()->getVariableName() &&
-           property.isPrimaryKey(tableID) && !property.localPrimaryKey;
+           property.isPrimaryKey(tableID) && (allowLocalKey || !property.localPrimaryKey);
 }
 
 // Correlated variant of tryPlanQueryPrimaryKeyLookup for OPTIONAL MATCH: when the optional
@@ -187,6 +190,10 @@ bool Planner::tryPlanQueryPrimaryKeyLookup(const QueryGraphCollection& queryGrap
     if (table->tryGetPrimaryKeyIndex() == nullptr) {
         return false;
     }
+    // A LOCAL key: the lookup probes the index of each namespace the node's namespace predicates
+    // leave, so it finds the one row of a selected namespace, or one row per namespace when
+    // several are selected or none is (RiaGraphDev#318).
+    const auto localKey = table->hasLocalPrimaryKey();
 
     std::shared_ptr<Expression> key;
     expression_vector residualPredicates;
@@ -197,10 +204,10 @@ bool Planner::tryPlanQueryPrimaryKeyLookup(const QueryGraphCollection& queryGrap
         }
         auto lhs = predicate->getChild(0);
         auto rhs = predicate->getChild(1);
-        if (isNodePrimaryKey(*rhs, *node, tableID)) {
+        if (isNodePrimaryKey(*rhs, *node, tableID, localKey)) {
             std::swap(lhs, rhs);
         }
-        if (key == nullptr && isNodePrimaryKey(*lhs, *node, tableID) &&
+        if (key == nullptr && isNodePrimaryKey(*lhs, *node, tableID, localKey) &&
             plan.getSchema()->evaluable(*rhs) &&
             !getDependentExprs(rhs, *plan.getSchema()).empty()) {
             key = rhs;
@@ -221,12 +228,32 @@ bool Planner::tryPlanQueryPrimaryKeyLookup(const QueryGraphCollection& queryGrap
         properties.end());
     const auto dependentExprs = getDependentExprs(key, *plan.getSchema());
     DASSERT(!dependentExprs.empty());
-    const auto outputGroupPos = plan.getSchema()->getGroupPos(*dependentExprs[0]);
-    for ([[maybe_unused]] auto& dependentExpr : dependentExprs) {
-        DASSERT(plan.getSchema()->getGroupPos(*dependentExpr) == outputGroupPos);
+    // A key over several groups (UNWIND ... AS i UNWIND ... AS j MATCH (a {id: i + j})) is fine:
+    // every group was flattened above, so the node can be written into any of them. Asserting
+    // one group here failed such a statement in builds with runtime checks.
+    auto outputGroupPos = plan.getSchema()->getGroupPos(*dependentExprs[0]);
+    for (auto& dependentExpr : dependentExprs) {
+        DASSERT(plan.getSchema()->getGroup(dependentExpr)->isFlat());
+        outputGroupPos = std::min(outputGroupPos, plan.getSchema()->getGroupPos(*dependentExpr));
     }
     auto lookup = std::make_shared<LogicalQueryPrimaryKeyLookup>(tableID, node->getInternalID(),
         properties, key, outputGroupPos, plan.getLastOperator());
+    if (localKey) {
+        // The predicates stay in the plan as filters: they are what decides the result, the
+        // scope only keeps the lookup from probing namespaces they would drop anyway.
+        NamespaceSet scope;
+        std::vector<std::shared_ptr<const function::NamespaceScopeSource>> sources;
+        for (auto& predicate : predicates) {
+            if (auto predicateScope =
+                    function::getNamespacePredicateScope(*predicate, *node->getInternalID())) {
+                scope = scope.intersect(*predicateScope);
+            } else if (auto source = function::getNamespacePredicateSource(*predicate,
+                           *node->getInternalID())) {
+                sources.push_back(std::move(source));
+            }
+        }
+        lookup->setLocalKeyScope(std::move(scope), std::move(sources));
+    }
     lookup->computeFactorizedSchema();
     lookup->setCardinality(plan.getCardinality());
     plan.setLastOperator(std::move(lookup));
@@ -1982,6 +2009,9 @@ void Planner::planOptionalMatch(const QueryGraphCollection& queryGraphCollection
         legPredicates, correlatedExprs, *leftPlan.getSchema(), pkLookupKey, pkLookupResiduals);
     std::vector<expression_pair> joinConditions;
     LogicalPlan rightPlan;
+    // The correlated plans below join back on the outer values themselves; the unnested
+    // left join joins on equalities taken from the predicates, where NULL matches nothing.
+    bool joinOnCorrelatedValues = true;
     const auto strategy = decision.decide();
     if (strategy == CorrelatedOptionalLegDecision::Strategy::PRIMARY_KEY_LOOKUP &&
         tryPlanCorrelatedPrimaryKeyLookup(queryGraphCollection, legPredicates, correlatedExprs,
@@ -2003,6 +2033,7 @@ void Planner::planOptionalMatch(const QueryGraphCollection& queryGraphCollection
         info.predicates = analyzer.getNonCorrelatedPredicates();
         rightPlan = planQueryGraphCollectionInNewContext(queryGraphCollection, info);
         joinConditions = analyzer.getJoinConditions();
+        joinOnCorrelatedValues = false;
     } else {
         // Correlated: expression scan + distinct & inner join. Also the safe fallback
         // if a PK-eligible leg ever fails to build (eligibility and builder agree by
@@ -2021,11 +2052,108 @@ void Planner::planOptionalMatch(const QueryGraphCollection& queryGraphCollection
     } else {
         appendHashJoin(joinConditions, JoinType::LEFT, mark, leftPlan, rightPlan, leftPlan);
     }
+    leftPlan.getLastOperator()->cast<LogicalHashJoin>().setMatchNullKeys(joinOnCorrelatedValues);
+}
+
+static std::unordered_set<std::string> collectGraphVarNames(const QueryGraph& queryGraph) {
+    std::unordered_set<std::string> names;
+    for (auto& node : queryGraph.getQueryNodes()) {
+        names.insert(node->getUniqueName());
+    }
+    for (auto& rel : queryGraph.getQueryRels()) {
+        names.insert(rel->getUniqueName());
+    }
+    return names;
+}
+
+// A MATCH of several disconnected patterns after an earlier clause, e.g.
+//   UNWIND range(1, 10000) AS i MATCH (a:L {id: i}), (b:L {id: i + 1}) ...
+// Planned as one right-hand side, the patterns are cross-producted with each other before
+// they meet the left plan: a.id = i and b.id = i + 1 both depend on i, so neither can be
+// applied inside, and the build side becomes the cartesian product of two full scans. It is
+// quadratic in the table size: a 64 MiB pool was full at 30k rows of L, whatever the size
+// of the UNWIND (RiaGraphDev#221). Joining the patterns onto the left plan one at a time
+// lets each one correlate on its own (a primary-key lookup, or a hash join on a.id = i) and
+// keeps every build side linear. Each pattern takes the predicates that need no variable of
+// a pattern still to come; whatever spans patterns is applied once they are all joined.
+void Planner::planRegularMatchPerQueryGraph(const QueryGraphCollection& queryGraphCollection,
+    const expression_vector& predicates, LogicalPlan& leftPlan) {
+    const auto numGraphs = queryGraphCollection.getNumQueryGraphs();
+    std::vector<std::unordered_set<std::string>> graphVars;
+    for (auto i = 0u; i < numGraphs; ++i) {
+        graphVars.push_back(collectGraphVarNames(*queryGraphCollection.getQueryGraph(i)));
+    }
+    std::vector<std::unordered_set<std::string>> predicateVars;
+    for (auto& predicate : predicates) {
+        auto collector = DependentVarNameCollector();
+        collector.visit(predicate);
+        predicateVars.push_back(collector.getVarNames());
+    }
+    // A pattern tied to the left plan goes first, by a node the left plan already binds or a
+    // predicate over the left plan's variables; the others would only multiply its rows.
+    auto isOuterVar = [&](const std::string& name) {
+        return std::none_of(graphVars.begin(), graphVars.end(),
+            [&](const auto& vars) { return vars.contains(name); });
+    };
+    auto isCorrelated = [&](idx_t graphIdx) {
+        for (auto& node : queryGraphCollection.getQueryGraph(graphIdx)->getQueryNodes()) {
+            if (leftPlan.getSchema()->isExpressionInScope(*node->getInternalID())) {
+                return true;
+            }
+        }
+        for (auto& vars : predicateVars) {
+            auto inGraph = std::any_of(vars.begin(), vars.end(),
+                [&](const auto& name) { return graphVars[graphIdx].contains(name); });
+            auto inOtherGraph = std::any_of(vars.begin(), vars.end(), [&](const auto& name) {
+                return !graphVars[graphIdx].contains(name) && !isOuterVar(name);
+            });
+            if (inGraph && !inOtherGraph && std::any_of(vars.begin(), vars.end(), isOuterVar)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    std::vector<idx_t> order;
+    for (auto i = 0u; i < numGraphs; ++i) {
+        if (isCorrelated(i)) {
+            order.push_back(i);
+        }
+    }
+    for (auto i = 0u; i < numGraphs; ++i) {
+        if (std::find(order.begin(), order.end(), i) == order.end()) {
+            order.push_back(i);
+        }
+    }
+    std::vector<bool> planned(predicates.size(), false);
+    for (auto pos = 0u; pos < numGraphs; ++pos) {
+        std::unordered_set<std::string> laterVars;
+        for (auto later = pos + 1; later < numGraphs; ++later) {
+            laterVars.insert(graphVars[order[later]].begin(), graphVars[order[later]].end());
+        }
+        expression_vector graphPredicates;
+        for (auto j = 0u; j < predicates.size(); ++j) {
+            if (planned[j] || std::any_of(predicateVars[j].begin(), predicateVars[j].end(),
+                                  [&](const auto& name) { return laterVars.contains(name); })) {
+                continue;
+            }
+            planned[j] = true;
+            graphPredicates.push_back(predicates[j]);
+        }
+        QueryGraphCollection singleGraph;
+        singleGraph.addAndMergeQueryGraphIfConnected(
+            *queryGraphCollection.getQueryGraph(order[pos]));
+        planRegularMatch(singleGraph, graphPredicates, leftPlan, nullptr /* hint */);
+    }
 }
 
 void Planner::planRegularMatch(const QueryGraphCollection& queryGraphCollection,
     const expression_vector& predicates, LogicalPlan& leftPlan,
     std::shared_ptr<BoundJoinHintNode> hint) {
+    // A join hint names the whole pattern, so it keeps the collection together.
+    if (hint == nullptr && queryGraphCollection.getNumQueryGraphs() > 1) {
+        planRegularMatchPerQueryGraph(queryGraphCollection, predicates, leftPlan);
+        return;
+    }
     // Correlated subqueries and OPTIONAL MATCH use dedicated join planning paths. Extending this
     // lookup to them requires a rewrite that preserves their Mark/Left Join semantics.
     if (tryPlanQueryPrimaryKeyLookup(queryGraphCollection, predicates, leftPlan)) {
@@ -2120,6 +2248,8 @@ void Planner::planSubquery(const std::shared_ptr<Expression>& expression, Logica
     auto analyzer = SubqueryPredicatePullUpAnalyzer(*outerPlan.getSchema(),
         *subquery->getQueryGraphCollection());
     std::vector<expression_pair> joinConditions;
+    // As in planOptionalMatch: only the expression-scan plan joins on the outer values.
+    bool joinOnCorrelatedValues = false;
     if (analyzer.analyze(predicates)) {
         // Unnest as inner join
         info.subqueryType = SubqueryPlanningType::UNNEST_CORRELATED;
@@ -2139,6 +2269,7 @@ void Planner::planSubquery(const std::shared_ptr<Expression>& expression, Logica
         innerPlan =
             planQueryGraphCollectionInNewContext(*subquery->getQueryGraphCollection(), info);
         appendAccumulate(correlatedExprs, outerPlan);
+        joinOnCorrelatedValues = true;
     }
     switch (subquery->getSubqueryType()) {
     case common::SubqueryType::EXISTS: {
@@ -2156,6 +2287,7 @@ void Planner::planSubquery(const std::shared_ptr<Expression>& expression, Logica
     default:
         UNREACHABLE_CODE;
     }
+    outerPlan.getLastOperator()->cast<LogicalHashJoin>().setMatchNullKeys(joinOnCorrelatedValues);
 }
 
 void Planner::planSubqueryIfNecessary(std::shared_ptr<Expression> expression, LogicalPlan& plan) {

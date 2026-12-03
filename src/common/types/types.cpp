@@ -161,10 +161,23 @@ const std::vector<StructField>& StructType::getFields(const LogicalType& type) {
     return structTypeInfo->getStructFields();
 }
 
+// A STRUCT is a map, and map keys are case-sensitive, as in Neo4j: {a: 1, A: 2} has two keys,
+// and {a: 1} and {A: 1} have different ones. Looking STRUCT fields up case-insensitively made
+// combining [{a: 1}, {A: 2}] rename a to A, and {a: 1, A: 2}.A return 1
+// (cntSafety/RiaGraph#218). The tags of a UNION follow the same rule: UNION(a INT64, A STRING)
+// has two members, and looking them up case-insensitively made union_extract(u, 'A') read the
+// member a. NODE, REL and RECURSIVE_REL share StructTypeInfo, but their field names are catalog
+// property names, which bind case-insensitively like the catalog itself
+// (PropertyDefinitionCollection, NodeOrRelExpression), so they keep that rule.
+static bool hasCaseSensitiveFieldNames(const LogicalType& type) {
+    return type.getLogicalTypeID() == LogicalTypeID::STRUCT ||
+           type.getLogicalTypeID() == LogicalTypeID::UNION;
+}
+
 bool StructType::hasField(const LogicalType& type, const std::string& key) {
     DASSERT(type.getPhysicalType() == PhysicalTypeID::STRUCT);
     auto structTypeInfo = type.extraTypeInfo->constPtrCast<StructTypeInfo>();
-    return structTypeInfo->hasField(key);
+    return structTypeInfo->hasField(key, hasCaseSensitiveFieldNames(type));
 }
 
 const StructField& StructType::getField(const LogicalType& type, struct_field_idx_t idx) {
@@ -176,13 +189,13 @@ const StructField& StructType::getField(const LogicalType& type, struct_field_id
 const StructField& StructType::getField(const LogicalType& type, const std::string& key) {
     DASSERT(type.getPhysicalType() == PhysicalTypeID::STRUCT);
     auto structTypeInfo = type.extraTypeInfo->constPtrCast<StructTypeInfo>();
-    return structTypeInfo->getStructField(key);
+    return structTypeInfo->getStructField(key, hasCaseSensitiveFieldNames(type));
 }
 
 struct_field_idx_t StructType::getFieldIdx(const LogicalType& type, const std::string& key) {
     DASSERT(type.getPhysicalType() == PhysicalTypeID::STRUCT);
     auto structTypeInfo = type.extraTypeInfo->constPtrCast<StructTypeInfo>();
-    return structTypeInfo->getStructFieldIdx(key);
+    return structTypeInfo->getStructFieldIdx(key, hasCaseSensitiveFieldNames(type));
 }
 
 const LogicalType& MapType::getKeyType(const LogicalType& type) {
@@ -211,7 +224,11 @@ const LogicalType& UnionType::getFieldType(const LogicalType& type, union_field_
 
 const LogicalType& UnionType::getFieldType(const LogicalType& type, const std::string& key) {
     DASSERT(type.getLogicalTypeID() == LogicalTypeID::UNION);
-    return StructType::getFieldType(type, key);
+    auto idx = getFieldIdx(type, key);
+    if (idx == INVALID_STRUCT_FIELD_IDX) {
+        throw BinderException("Cannot find field " + key + " in UNION.");
+    }
+    return getFieldType(type, idx);
 }
 
 uint64_t UnionType::getNumFields(const LogicalType& type) {
@@ -220,13 +237,23 @@ uint64_t UnionType::getNumFields(const LogicalType& type) {
 }
 
 bool UnionType::hasField(const LogicalType& type, const std::string& key) {
-    DASSERT(type.getLogicalTypeID() == LogicalTypeID::UNION);
-    return StructType::hasField(type, key);
+    return getFieldIdx(type, key) != INVALID_STRUCT_FIELD_IDX;
 }
 
+// A member is found among the fields after the internal tag field, by position, never through the
+// STRUCT's name map: that map also holds the tag field, so a member named like it ("tag") resolved
+// to the tag field, and union_extract(u, 'tag') read the tag of any UNION
+// (cntSafety/RiaGraph#334). The tag field is identified by its position (TAG_FIELD_IDX) only, so
+// every member name is free. Names compare case-sensitively, like STRUCT field names.
 union_field_idx_t UnionType::getFieldIdx(const LogicalType& type, const std::string& key) {
     DASSERT(type.getLogicalTypeID() == LogicalTypeID::UNION);
-    return StructType::getFieldIdx(type, key) - 1; // inverse of getInternalFieldIdx
+    const auto& fields = StructType::getFields(type);
+    for (auto i = 0u; i < getNumFields(type); ++i) {
+        if (fields[getInternalFieldIdx(i)].getName() == key) {
+            return i;
+        }
+    }
+    return INVALID_STRUCT_FIELD_IDX;
 }
 
 std::string PhysicalTypeUtils::toString(PhysicalTypeID physicalType) {
@@ -426,33 +453,34 @@ StructField StructField::copy() const {
 
 StructTypeInfo::StructTypeInfo(std::vector<StructField>&& fields) : fields{std::move(fields)} {
     for (auto i = 0u; i < this->fields.size(); i++) {
-        auto fieldName = this->fields[i].getName();
-        StringUtils::toUpper(fieldName);
-        fieldNameToIdxMap.emplace(std::move(fieldName), i);
+        fieldNameToIdxMap.emplace(this->fields[i].getName(), i);
     }
 }
 
 StructTypeInfo::StructTypeInfo(const std::vector<std::string>& fieldNames,
     const std::vector<LogicalType>& fieldTypes) {
     for (auto i = 0u; i < fieldNames.size(); ++i) {
-        auto fieldName = fieldNames[i];
-        auto normalizedFieldName = fieldName;
-        StringUtils::toUpper(normalizedFieldName);
-        fieldNameToIdxMap.emplace(normalizedFieldName, i);
-        fields.emplace_back(fieldName, fieldTypes[i].copy());
+        fieldNameToIdxMap.emplace(fieldNames[i], i);
+        fields.emplace_back(fieldNames[i], fieldTypes[i].copy());
     }
 }
 
-bool StructTypeInfo::hasField(const std::string& fieldName) const {
-    auto copy = fieldName;
-    StringUtils::toUpper(copy);
-    return fieldNameToIdxMap.contains(copy);
+bool StructTypeInfo::hasField(const std::string& fieldName, bool caseSensitive) const {
+    return getStructFieldIdx(fieldName, caseSensitive) != INVALID_STRUCT_FIELD_IDX;
 }
 
-struct_field_idx_t StructTypeInfo::getStructFieldIdx(std::string fieldName) const {
-    StringUtils::toUpper(fieldName);
-    if (fieldNameToIdxMap.contains(fieldName)) {
-        return fieldNameToIdxMap.at(fieldName);
+struct_field_idx_t StructTypeInfo::getStructFieldIdx(const std::string& fieldName,
+    bool caseSensitive) const {
+    if (auto it = fieldNameToIdxMap.find(fieldName); it != fieldNameToIdxMap.end()) {
+        return it->second;
+    }
+    if (!caseSensitive) {
+        // Catalog names are unique case-insensitively, so the first match is the only one.
+        for (auto i = 0u; i < fields.size(); ++i) {
+            if (StringUtils::caseInsensitiveEquals(fields[i].getName(), fieldName)) {
+                return i;
+            }
+        }
     }
     return INVALID_STRUCT_FIELD_IDX;
 }
@@ -461,8 +489,9 @@ const StructField& StructTypeInfo::getStructField(struct_field_idx_t idx) const 
     return fields[idx];
 }
 
-const StructField& StructTypeInfo::getStructField(const std::string& fieldName) const {
-    auto idx = getStructFieldIdx(fieldName);
+const StructField& StructTypeInfo::getStructField(const std::string& fieldName,
+    bool caseSensitive) const {
+    auto idx = getStructFieldIdx(fieldName, caseSensitive);
     if (idx == INVALID_STRUCT_FIELD_IDX) {
         throw BinderException("Cannot find field " + fieldName + " in STRUCT.");
     }
@@ -592,15 +621,15 @@ bool LogicalType::operator==(const LogicalType& other) const {
         // STRUCT(a INT64, b INT64), STRUCT(b INT64, a INT64) and STRUCT(c INT64, d INT64) are
         // three different types. Comparing only the field types made them "equal", and a value
         // of one was then read positionally as another, silently moving values to other keys
-        // (cntSafety/RiaGraph#193). Field names compare case-insensitively, like every
-        // STRUCT field lookup. The check is deliberately limited to STRUCT: NODE/REL/UNION
-        // also carry a StructTypeInfo, but their identity rules are unchanged.
+        // (cntSafety/RiaGraph#193). Field names compare case-sensitively, like every STRUCT
+        // field lookup (map keys, cntSafety/RiaGraph#218). The check is deliberately limited
+        // to STRUCT: NODE/REL/UNION also carry a StructTypeInfo, but their identity rules are
+        // unchanged.
         if (typeID == LogicalTypeID::STRUCT) {
             const auto& fields = StructType::getFields(*this);
             const auto& otherFields = StructType::getFields(other);
             for (auto i = 0u; i < fields.size(); ++i) {
-                if (!StringUtils::caseInsensitiveEquals(fields[i].getName(),
-                        otherFields[i].getName())) {
+                if (fields[i].getName() != otherFields[i].getName()) {
                     return false;
                 }
             }
@@ -1623,13 +1652,13 @@ static bool tryCombineListArrayTypes(const LogicalType& left, const LogicalType&
     return true;
 }
 
-// Maps are keyed by name, so two STRUCTs combine field by field by NAME (case-insensitive, like
-// every STRUCT field lookup), never by position. The result has the union of both key sets: a key
-// that only one side has reads as NULL on the other side once that value is cast to the combined
-// type. Field order of the result is deterministic: first-occurrence order, i.e. the left
-// type's fields in their order, followed by the right-only fields in the right type's order.
-// A field whose type is the NULL-literal type (ANY/STRING, see canAlwaysCast) takes the other
-// side's type through tryGetMaxLogicalType. See cntSafety/RiaGraph#193.
+// Maps are keyed by name, so two STRUCTs combine field by field by NAME (case-sensitive, like
+// every STRUCT field lookup, cntSafety/RiaGraph#218), never by position. The result has the
+// union of both key sets: a key that only one side has reads as NULL on the other side once that
+// value is cast to the combined type. Field order of the result is deterministic: first-occurrence
+// order, i.e. the left type's fields in their order, followed by the right-only fields in the right
+// type's order. A field whose type is the NULL-literal type (ANY/STRING, see canAlwaysCast) takes
+// the other side's type through tryGetMaxLogicalType. See cntSafety/RiaGraph#193.
 static bool tryCombineStructTypes(const LogicalType& left, const LogicalType& right,
     LogicalType& result) {
     const auto& leftFields = StructType::getFields(left);

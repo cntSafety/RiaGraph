@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #include "binder/expression/expression_util.h"
 #include "common/exception/message.h"
 #include "common/exception/runtime.h"
@@ -28,12 +30,24 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapOrderBy(const LogicalOperator* 
     expression_map<ft_col_idx_t> payloadToColIdx;
     auto payloadSchema = FactorizedTableSchema();
     auto mayContainUnFlatKey = inSchema->getNumGroups() == 1;
+    // TOP_K stores one flat row per output row. With several groups its keys are flat, and it
+    // turns the rows of the unflat payload groups into flat rows itself (TopKBuffer::append).
+    const auto isTopK = logicalOrderBy.hasLimitNum();
+    std::vector<data_chunk_pos_t> unflatPayloadChunksPos;
+    if (isTopK && !mayContainUnFlatKey) {
+        for (auto groupPos : inSchema->getGroupsPosInScope()) {
+            if (!inSchema->getGroup(groupPos)->isFlat()) {
+                unflatPayloadChunksPos.push_back(groupPos);
+            }
+        }
+        std::sort(unflatPayloadChunksPos.begin(), unflatPayloadChunksPos.end());
+    }
     for (auto i = 0u; i < payloadExpressions.size(); ++i) {
         auto expression = payloadExpressions[i];
         auto [dataChunkPos, vectorPos] = inSchema->getExpressionPos(*expression);
         payloadsPos.emplace_back(dataChunkPos, vectorPos);
         payloadTypes.push_back(expression->dataType.copy());
-        if (!inSchema->getGroup(dataChunkPos)->isFlat() && !mayContainUnFlatKey) {
+        if (!inSchema->getGroup(dataChunkPos)->isFlat() && !mayContainUnFlatKey && !isTopK) {
             // payload is unFlat and not in the same group as keys
             auto columnSchema =
                 ColumnSchema(true /* isUnFlat */, dataChunkPos, sizeof(overflow_value_t));
@@ -81,7 +95,8 @@ std::unique_ptr<PhysicalOperator> PlanMapper::mapOrderBy(const LogicalOperator* 
         auto printInfo =
             std::make_unique<TopKPrintInfo>(keyExpressions, payloadExpressions, skipNum, limitNum);
         auto topK = make_unique<TopK>(std::move(orderByDataInfo), topKSharedState, skipNum,
-            limitNum, std::move(prevOperator), getOperatorID(), printInfo->copy());
+            limitNum, std::move(unflatPayloadChunksPos), std::move(prevOperator), getOperatorID(),
+            printInfo->copy());
         topK->setDescriptor(std::make_unique<ResultSetDescriptor>(inSchema));
         auto scan =
             std::make_unique<TopKScan>(outPos, topKSharedState, getOperatorID(), printInfo->copy());

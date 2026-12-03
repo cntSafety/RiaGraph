@@ -104,6 +104,7 @@ private:
         std::optional<common::uuid> legacyCheckpointDatabaseID = std::nullopt,
         bool checkpointBundle = false);
     void acquireCheckpointLocks();
+    void rollbackHeaderPageRanges();
 
     PageRange serializeCatalog(const catalog::Catalog& catalog, StorageManager& storageManager);
     PageRange serializeCatalogSnapshot(const catalog::Catalog& catalog,
@@ -144,6 +145,9 @@ protected:
     std::unordered_map<common::table_id_t, uint64_t> tableEpochWatermarks;
     std::unordered_map<StorageManager*, bool> storageChangesByManager;
     std::unordered_map<StorageManager*, bool> walRotatedByManager;
+    // The catalog and metadata ranges the header phase wrote, per storage manager whose header
+    // it began to replace, partition children's included (see rollbackHeaderPageRanges).
+    std::unordered_map<StorageManager*, std::vector<PageRange>> headerPageRangesWritten;
     std::vector<CheckpointTarget> checkpointTargets;
     std::unordered_map<StorageManager*, std::unordered_map<common::table_id_t, uint64_t>>
         tableEpochWatermarksByManager;

@@ -2,6 +2,7 @@
 
 #include "binder/expression/expression.h"
 #include "expression_evaluator.h"
+#include "function/scalar_function.h"
 
 namespace riag {
 namespace main {
@@ -29,6 +30,23 @@ public:
         return make_unique<PathExpressionEvaluator>(expression, copyVector(children));
     }
 
+    // A field of a path's node or rel is typed by combining the types of every node or rel the path
+    // takes it from (Binder::createPath). An input whose own type differs is cast, one value at a
+    // time, through two one-value vectors.
+    struct FieldCast {
+        std::shared_ptr<common::ValueVector> input;
+        std::shared_ptr<common::ValueVector> output;
+        function::scalar_func_exec_t execFunc;
+        std::unique_ptr<function::FunctionBindData> bindData;
+
+        void cast(const common::ValueVector& inputVector, common::offset_t inputPos,
+            common::ValueVector& resultVector, common::offset_t resultPos);
+    };
+    struct FieldInput {
+        common::ValueVector* vector = nullptr; // nullptr if the input has no such field
+        std::unique_ptr<FieldCast> cast;       // nullptr if the types match
+    };
+
 private:
     struct InputVectors {
         // input can either be NODE, REL or RECURSIVE_REL
@@ -42,8 +60,8 @@ private:
         // relsDataInput is REL for RECURSIVE_REL input and nullptr otherwise
         common::ValueVector* relsDataInput = nullptr;
 
-        std::vector<common::ValueVector*> nodeFieldVectors;
-        std::vector<common::ValueVector*> relFieldVectors;
+        std::vector<FieldInput> nodeFieldVectors;
+        std::vector<FieldInput> relFieldVectors;
     };
 
     void resolveResultVector(const processor::ResultSet& resultSet,
@@ -53,8 +71,7 @@ private:
     uint64_t copyRels(common::sel_t resultPos);
 
     void copyFieldVectors(common::offset_t inputVectorPos,
-        const std::vector<common::ValueVector*>& inputFieldVectors,
-        common::offset_t& resultVectorPos,
+        const std::vector<FieldInput>& inputFieldVectors, common::offset_t& resultVectorPos,
         const std::vector<common::ValueVector*>& resultFieldVectors);
 
 private:

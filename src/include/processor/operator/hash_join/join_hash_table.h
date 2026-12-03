@@ -11,8 +11,10 @@ namespace processor {
 
 class JoinHashTable : public BaseHashTable {
 public:
+    // matchNullKeys: a NULL key matches a NULL key instead of being discarded on build and
+    // probe (see planner::LogicalHashJoin::setMatchNullKeys).
     JoinHashTable(storage::MemoryManager& memoryManager, common::logical_type_vec_t keyTypes,
-        FactorizedTableSchema tableSchema);
+        FactorizedTableSchema tableSchema, bool matchNullKeys = false);
 
     uint64_t appendVectors(const std::vector<common::ValueVector*>& keyVectors,
         const std::vector<common::ValueVector*>& payloadVectors, common::DataChunkState* keyState);
@@ -74,6 +76,8 @@ public:
 private:
     uint64_t appendVectorsDiscardingNulls(const std::vector<common::ValueVector*>& keyVectors,
         const std::vector<common::ValueVector*>& payloadVectors, common::DataChunkState* keyState);
+    uint64_t appendSelectedVectors(const std::vector<common::ValueVector*>& keyVectors,
+        const std::vector<common::ValueVector*>& payloadVectors, common::DataChunkState* keyState);
     uint8_t** findHashSlot(const uint8_t* tuple) const;
     // This function returns the pointer that previously stored in the same slot.
     uint8_t* insertEntry(uint8_t* tuple) const;
@@ -87,6 +91,7 @@ private:
     static constexpr uint64_t PREV_PTR_COL_IDX = 1;
     static constexpr uint64_t HASH_COL_IDX = 2;
     uint64_t prevPtrColOffset;
+    bool matchNullKeys;
     // The copy of the unflat key state's selection vector that appendVectors compacts.
     std::shared_ptr<common::SelectionVector> nullFreeSelVector;
 };

@@ -48,6 +48,12 @@ void appendIntegral(std::vector<uint8_t>& bytes, T value) {
 
 template<typename T>
 void appendFloat(std::vector<uint8_t>& bytes, T value) {
+    // -0.0 = 0.0, so the two are one key: a lookup for either must find the rows holding the
+    // other. Their bit patterns differ in the sign, which the encoding below would turn into two
+    // keys, the largest negative and the smallest non-negative one.
+    if (value == 0) {
+        value = 0;
+    }
     using U = std::conditional_t<sizeof(T) == sizeof(uint32_t), uint32_t, uint64_t>;
     U encoded = 0;
     std::memcpy(&encoded, &value, sizeof(T));
@@ -580,8 +586,12 @@ void ArtPrimaryKeyIndex::insertSecondaryInternal(const ArtKey& key, offset_t off
     if (!node->overflowOffsets) {
         node->overflowOffsets = std::make_unique<std::vector<offset_t>>();
     }
-    DASSERT(std::find(node->overflowOffsets->begin(), node->overflowOffsets->end(), offset) ==
-            node->overflowOffsets->end());
+    // A row can hold an entry for a value it had before and has again: an update keeps the old
+    // entries until no snapshot needs them.
+    if (std::find(node->overflowOffsets->begin(), node->overflowOffsets->end(), offset) !=
+        node->overflowOffsets->end()) {
+        return;
+    }
     node->overflowOffsets->push_back(offset);
 }
 
@@ -789,6 +799,98 @@ bool ArtPrimaryKeyIndex::eraseOffsetInternal(Node& node, offset_t offset) {
     return node.empty();
 }
 
+bool ArtPrimaryKeyIndex::removeStaleEntriesInternal(Node& node, std::vector<uint8_t>& key,
+    const std::unordered_map<offset_t, ArtKey>& liveKeys) {
+    const auto keySizeBeforePrefix = key.size();
+    key.insert(key.end(), node.prefix.begin(), node.prefix.end());
+    if (node.hasOffsets()) {
+        const auto isStale = [&](offset_t offset) {
+            const auto it = liveKeys.find(offset);
+            return it != liveKeys.end() && it->second.getBytes() != key;
+        };
+        std::vector<offset_t> staleOffsets;
+        if (node.offset.has_value() && isStale(node.offset.value())) {
+            staleOffsets.push_back(node.offset.value());
+        }
+        if (node.overflowOffsets) {
+            for (const auto offset : *node.overflowOffsets) {
+                if (isStale(offset)) {
+                    staleOffsets.push_back(offset);
+                }
+            }
+        }
+        for (const auto offset : staleOffsets) {
+            eraseOffsetFromLeaf(node, offset);
+        }
+    }
+    const auto visitChild = [&](uint8_t byte, Node& child) {
+        key.push_back(byte);
+        const auto childEmpty = removeStaleEntriesInternal(child, key, liveKeys);
+        key.pop_back();
+        return childEmpty;
+    };
+    switch (node.kind) {
+    case Node::Kind::NODE4:
+    case Node::Kind::NODE16: {
+        for (auto i = 0u; i < node.count;) {
+            const auto byte = node.small.keys[i];
+            if (visitChild(byte, *node.small.children[i])) {
+                node.removeChild(byte);
+                continue;
+            }
+            ++i;
+        }
+        break;
+    }
+    case Node::Kind::NODE48:
+        for (auto byte = 0u; byte < node.node48->childIndex.size(); ++byte) {
+            const auto pos = node.node48->childIndex[byte];
+            if (pos == Node::EMPTY_MARKER) {
+                continue;
+            }
+            if (visitChild(static_cast<uint8_t>(byte), *node.node48->children[pos])) {
+                node.removeChild(static_cast<uint8_t>(byte));
+            }
+        }
+        break;
+    case Node::Kind::NODE256:
+        for (auto byte = 0u; byte < node.node256->children.size(); ++byte) {
+            if (!node.node256->children[byte]) {
+                continue;
+            }
+            if (visitChild(static_cast<uint8_t>(byte), *node.node256->children[byte])) {
+                node.removeChild(static_cast<uint8_t>(byte));
+            }
+        }
+        break;
+    default:
+        UNREACHABLE_CODE;
+    }
+    key.resize(keySizeBeforePrefix);
+    return node.empty();
+}
+
+void ArtPrimaryKeyIndex::removeStaleEntries(const std::unordered_map<offset_t, ArtKey>& liveKeys) {
+    if (indexInfo.isPrimary || liveKeys.empty()) {
+        return;
+    }
+    std::lock_guard lck{mutex};
+    materializeDiskTree();
+    std::vector<uint8_t> key;
+    removeStaleEntriesInternal(root, key, liveKeys);
+}
+
+void ArtPrimaryKeyIndex::eraseEntries(const std::vector<std::pair<ArtKey, offset_t>>& entries) {
+    if (indexInfo.isPrimary || entries.empty()) {
+        return;
+    }
+    std::lock_guard lck{mutex};
+    materializeDiskTree();
+    for (const auto& [key, offset] : entries) {
+        erase(key, offset);
+    }
+}
+
 void ArtPrimaryKeyIndex::commitInsert(transaction::Transaction*, const ValueVector& nodeIDVector,
     const std::vector<ValueVector*>& indexVectors, Index::InsertState& insertState) {
     DASSERT(indexVectors.size() == 1);
@@ -823,6 +925,10 @@ std::unique_ptr<Index::UpdateState> ArtPrimaryKeyIndex::initUpdateState(main::Cl
     return std::make_unique<UpdateState>();
 }
 
+// Adds an entry for the row's new value and keeps the entries it already has. Transactions whose
+// snapshot predates the update still find the row by its old value, and every lookup re-checks
+// the value it returns against its own snapshot. NodeTable removes the entries no snapshot needs
+// any more (removeStaleEntries).
 void ArtPrimaryKeyIndex::update(transaction::Transaction*, const ValueVector& nodeIDVector,
     ValueVector& propertyVector, UpdateState&) {
     if (indexInfo.isPrimary) {
@@ -833,7 +939,6 @@ void ArtPrimaryKeyIndex::update(transaction::Transaction*, const ValueVector& no
     for (auto i = 0u; i < nodeIDVector.state->getSelSize(); i++) {
         const auto nodeIDPos = nodeIDVector.state->getSelVector()[i];
         const auto offset = nodeIDVector.readNodeOffset(nodeIDPos);
-        eraseOffsetInternal(root, offset);
         const auto keyPos = propertyVector.state->getSelVector()[i];
         const auto key = ArtKey::encode(&propertyVector, keyPos);
         if (!key.empty()) {
@@ -842,6 +947,8 @@ void ArtPrimaryKeyIndex::update(transaction::Transaction*, const ValueVector& no
     }
 }
 
+// Erases every entry of the given rows. A DELETE does not call this for a secondary index: the
+// row keeps its entry for the snapshots that still see it, and visibility hides it from the rest.
 void ArtPrimaryKeyIndex::delete_(transaction::Transaction*, const ValueVector& nodeIDVector,
     DeleteState&) {
     if (indexInfo.isPrimary) {

@@ -5,7 +5,7 @@
 # Explicit targets to avoid conflict with files of the same name.
 .PHONY: \
 	release relwithdebinfo debug all allconfig alldebug \
-	test-build test test-build-release lcov fuzz \
+	test-build test test-build-release lcov \
 	java_native_header java javatest \
 	nodejs nodejstest \
 	python python-debug pytest pytest-debug \
@@ -63,12 +63,6 @@ ifdef UBSAN
 	CMAKE_FLAGS += -DENABLE_UBSAN=$(UBSAN)
 endif
 
-ifdef MSAN
-	CMAKE_FLAGS += -DENABLE_MEMORY_SANITIZER=$(MSAN)
-endif
-ifdef FUZZER
-	CMAKE_FLAGS += -DENABLE_FUZZER=$(FUZZER)
-endif
 ifdef ENABLE_DESER_DEBUG
 	CMAKE_FLAGS += -DENABLE_DESER_DEBUG=$(ENABLE_DESER_DEBUG)
 endif
@@ -163,41 +157,6 @@ alldebug:
 		-DBUILD_SHELL=TRUE \
 		-DBUILD_TESTS=TRUE \
 	)
-
-# libFuzzer targets (test/fuzz). Requires clang: there is no libFuzzer under GCC
-# or MSVC, so nothing in a default build reaches this.
-#
-# Which sanitizer is active is the caller's choice, so one recipe covers every
-# profile - see verification/fuzz/profiles/. The variables are named FUZZ_* and
-# forwarded to the sub-make rather than set directly, so that defaulting the
-# fuzz profile to ASan cannot leak into `make release` or `make test`.
-#
-#   make fuzz                                     ASan + UBSan (the default profile)
-#   make fuzz FUZZ_ASAN= FUZZ_UBSAN= FUZZ_MSAN=1  MSan; needs an instrumented libc++
-#
-# RUNTIME_CHECKS=1 matters. It compiles in the DASSERT invariant checks, several
-# of which sit exactly on the paths these targets explore; without it the fuzzer
-# finds hard memory errors only and misses violated invariants.
-#
-# FUZZ_BUILD_PATH keeps each profile in its own build tree, so switching profile
-# does not force a rebuild of the other.
-#
-# BUILD_RIAG/BUILD_STATIC_RIAG are passed explicitly even though both default to
-# TRUE: test/fuzz/CMakeLists.txt links the static `riag` target and fails the
-# configure with a pointed message if it is absent, and a build tree whose cache
-# still carries a FALSE from some earlier configure is exactly how that happens.
-FUZZ_ASAN ?= 1
-FUZZ_UBSAN ?= 1
-FUZZ_MSAN ?=
-FUZZ_BUILD_PATH ?= fuzz
-fuzz:
-	CC=$${CC:-clang} CXX=$${CXX:-clang++} $(MAKE) relwithdebinfo \
-		FUZZER=1 RUNTIME_CHECKS=1 SKIP_SINGLE_FILE_HEADER=1 \
-		$(if $(FUZZ_ASAN),ASAN=$(FUZZ_ASAN),) \
-		$(if $(FUZZ_UBSAN),UBSAN=$(FUZZ_UBSAN),) \
-		$(if $(FUZZ_MSAN),MSAN=$(FUZZ_MSAN),) \
-		BUILD_PATH="$(FUZZ_BUILD_PATH)" \
-		EXTRA_CMAKE_FLAGS="-DBUILD_SHELL=FALSE -DBUILD_SHARED_RIAG=FALSE -DBUILD_RIAG=TRUE -DBUILD_STATIC_RIAG=TRUE $(EXTRA_CMAKE_FLAGS)"
 
 # Main tests
 test-build:

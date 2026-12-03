@@ -25,6 +25,10 @@ public:
     bool contains(const transaction::Transaction* transaction, const std::string& name) const;
     common::namespace_id_t resolve(const transaction::Transaction* transaction,
         const std::string& name) const;
+    // The named namespace called `name`, as namespace() returns it. Unlike resolve() it does not
+    // throw: an unknown name selects none. Names match exactly, in resolve() as here.
+    std::optional<common::namespace_id_t> find(const transaction::Transaction* transaction,
+        const std::string& name) const;
     std::string getName(const transaction::Transaction* transaction,
         common::namespace_id_t id) const;
     common::namespace_id_t create(transaction::Transaction* transaction, const std::string& name,

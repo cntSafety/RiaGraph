@@ -164,3 +164,86 @@ Runtime exception: Step of range cannot be 0.
 -STATEMENT RETURN range(0, -1, 9223372036854775807);
 ---- 1
 []
+
+# range() used to compute end - start in the element type. For UINT32/UINT64 a descending range
+# wrapped to a huge size and wrote past the list (RiaGraphDev#239), a span wider than the type
+# overflowed it, and the step past the last element overflowed signed types. The element count is
+# now computed in the unsigned counterpart of the type and checked against the 32-bit list size.
+-CASE RangeBounds
+-LOG DescendingUnsignedIsEmpty
+-STATEMENT RETURN range(CAST(5, 'uint32'), CAST(4, 'uint32'));
+---- 1
+[]
+-STATEMENT RETURN range(CAST(5, 'uint32'), CAST(4, 'uint32'), CAST(1, 'uint32'));
+---- 1
+[]
+-STATEMENT RETURN range(CAST(27, 'uint32'), CAST(4, 'uint32'));
+---- 1
+[]
+-STATEMENT RETURN range(CAST(5, 'uint64'), CAST(4, 'uint64'));
+---- 1
+[]
+-STATEMENT RETURN range(CAST(5, 'uint128'), CAST(4, 'uint128'));
+---- 1
+[]
+-STATEMENT RETURN range(CAST(5, 'uint16'), CAST(4, 'uint16'));
+---- 1
+[]
+-STATEMENT RETURN range(CAST(5, 'uint8'), CAST(4, 'uint8'));
+---- 1
+[]
+-STATEMENT RETURN range(CAST(1, 'uint16'), CAST(55, 'uint16') / CAST(128, 'uint32'));
+---- 1
+[]
+-LOG AscendingAndEqualUnsigned
+-STATEMENT RETURN range(CAST(4, 'uint32'), CAST(5, 'uint32')), range(CAST(5, 'uint32'), CAST(5, 'uint32'));
+---- 1
+[4,5]|[5]
+-STATEMENT RETURN range(CAST(4, 'uint64'), CAST(5, 'uint64')), range(CAST(5, 'uint64'), CAST(5, 'uint64'));
+---- 1
+[4,5]|[5]
+-LOG NoStepPastTheTypeMaximum
+-STATEMENT RETURN range(CAST(4294967290, 'uint32'), CAST(4294967295, 'uint32'), CAST(2, 'uint32'));
+---- 1
+[4294967290,4294967292,4294967294]
+-STATEMENT RETURN range(CAST(18446744073709551610, 'uint64'), CAST(18446744073709551615, 'uint64'), CAST(4, 'uint64'));
+---- 1
+[18446744073709551610,18446744073709551614]
+-STATEMENT RETURN range(CAST(340282366920938463463374607431768211450, 'uint128'), CAST(340282366920938463463374607431768211455, 'uint128'), CAST(2, 'uint128'));
+---- 1
+[340282366920938463463374607431768211450,340282366920938463463374607431768211452,340282366920938463463374607431768211454]
+-STATEMENT RETURN range(9223372036854775800, 9223372036854775807, 5);
+---- 1
+[9223372036854775800,9223372036854775805]
+-STATEMENT RETURN range(-9223372036854775800, -9223372036854775807, -5);
+---- 1
+[-9223372036854775800,-9223372036854775805]
+-STATEMENT RETURN range(TO_INT8(127), TO_INT8(-128), TO_INT8(-128));
+---- 1
+[127,-1]
+-LOG SpanWiderThanTheType
+-STATEMENT RETURN range(-9223372036854775807, 9223372036854775807, 9223372036854775807);
+---- 1
+[-9223372036854775807,0,9223372036854775807]
+-STATEMENT RETURN range(9223372036854775807, -9223372036854775807, -9223372036854775807);
+---- 1
+[9223372036854775807,0,-9223372036854775807]
+-STATEMENT RETURN range(0, -9223372036854775807 - 1, -9223372036854775807 - 1);
+---- 1
+[0,-9223372036854775808]
+-STATEMENT RETURN range(CAST(-170141183460469231731687303715884105727, 'INT128'), CAST(170141183460469231731687303715884105727, 'INT128'), CAST(170141183460469231731687303715884105727, 'INT128'));
+---- 1
+[-170141183460469231731687303715884105727,0,170141183460469231731687303715884105727]
+-LOG TooManyElements
+-STATEMENT RETURN range(-9223372036854775807, 9223372036854775807);
+---- error
+Overflow exception: The result of range() exceeds the maximum list length of 4294967295 elements.
+-STATEMENT RETURN range(0, 4294967295);
+---- error
+Overflow exception: The result of range() exceeds the maximum list length of 4294967295 elements.
+-STATEMENT RETURN range(CAST(0, 'uint64'), CAST(18446744073709551615, 'uint64'));
+---- error
+Overflow exception: The result of range() exceeds the maximum list length of 4294967295 elements.
+-STATEMENT RETURN range(CAST(-170141183460469231731687303715884105727, 'INT128'), CAST(170141183460469231731687303715884105727, 'INT128'));
+---- error
+Overflow exception: The result of range() exceeds the maximum list length of 4294967295 elements.

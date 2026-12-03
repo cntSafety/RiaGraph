@@ -251,6 +251,8 @@ public:
     }
     bool hasUpdates(const transaction::Transaction* transaction, common::row_idx_t startRow,
         common::length_t numRows) const;
+    bool hasConflictingUpdate(const transaction::Transaction* transaction,
+        common::row_idx_t rowInChunk) const;
     // Plans retention against the horizon without mutating or reading pages.
     std::vector<VectorRetentionPlan> planUpdateRetention(common::transaction_t horizon) const;
     // True when any chain node still filters readers at the horizon. Plan-only.
@@ -260,7 +262,7 @@ public:
     // in-flight scans: every removed node is invisible to all live scans (startTS is
     // always >= the horizon), and empty vector shells are pruned only when unshared.
     void applyUpdateRetention(UpdateRetentionCapture&& capture);
-    // Copies retained chains (kept nodes, kept newest-below nodes, synthetic horizon base
+    // Copies retained chains (kept nodes, below-horizon nodes, synthetic horizon base
     // nodes) from an in-memory source chunk whose rows land `rowDelta` rows later in this
     // chunk. The source stays intact; base values are read from it directly.
     void transplantRetainedUpdates(const ColumnChunk& src, common::row_idx_t rowDelta,

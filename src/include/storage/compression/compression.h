@@ -87,6 +87,16 @@ union StorageValue {
 
     bool gt(const StorageValue& other, common::PhysicalTypeID type) const;
 
+    // Whether value lowers min (raises max) when a column chunk's statistics are widened. NaN
+    // is kept out of the bounds: no comparison holds against it, so a NaN bound would never
+    // be widened again, and a zone-map check against it would never find a value in range.
+    // A NaN bound, left only while every value seen was NaN (see getMinMaxStorageValue), gives
+    // way to any other value; a NaN value never moves a bound.
+    static bool lowersMin(const StorageValue& min, const StorageValue& value,
+        common::PhysicalTypeID type);
+    static bool raisesMax(const StorageValue& max, const StorageValue& value,
+        common::PhysicalTypeID type);
+
     // If the type cannot be stored in the statistics, readFromVector will return nullopt
     static std::optional<StorageValue> readFromVector(const common::ValueVector& vector,
         common::offset_t posInVector);

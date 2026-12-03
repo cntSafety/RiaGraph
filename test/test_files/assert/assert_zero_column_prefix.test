@@ -1,0 +1,124 @@
+-DATASET CSV empty
+
+--
+
+# A passing per-row ASSERT passes its input through unchanged. At the start of a statement that
+# input is one row with no columns, as for RETURN 1, so ASSERT c MATCH p RETURN ... is
+# MATCH p RETURN ... when c holds (cntSafety/RiaGraph#233, #224, tracker #232).
+#
+# An ASSERT counts as an update, so the planner puts the plan so far on the build side of the cross
+# product with the MATCH. That build side had nothing in scope, was materialized as no column, kept
+# no row, and the cross product returned nothing. The same holds for any plan prefix without a
+# column (a dummy scan, a WITH of constants, which the binder drops from the projection list). The
+# rows marked "right before the fix" must stay right. Expected results are Neo4j's semantics.
+
+-CASE AssertAtStatementStartThenMatch
+-STATEMENT CREATE NODE TABLE A(id STRING, PRIMARY KEY(id));
+---- ok
+-STATEMENT UNWIND ['a', 'b', 'c'] AS x CREATE (:A {id: x});
+---- ok
+-LOG RightBeforeTheFix
+-STATEMENT MATCH (n:A) RETURN count(*)
+---- 1
+3
+-STATEMENT WITH 1 AS x MATCH (n:A) RETURN count(*)
+---- 1
+3
+-STATEMENT ASSERT true UNWIND [1, 2] AS y MATCH (n:A) RETURN count(*)
+---- 1
+6
+-STATEMENT UNWIND [1] AS x ASSERT true MATCH (n:A) RETURN count(*)
+---- 1
+3
+-STATEMENT ASSERT count(*) = 1 MATCH (n:A) RETURN count(*)
+---- 1
+3
+-STATEMENT ASSERT true RETURN 1 AS one
+---- 1
+1
+-STATEMENT ASSERT false MATCH (n:A) RETURN count(*)
+---- error
+Assertion failed: false
+-STATEMENT ASSERT false WITH 1 AS y MATCH (n:A) RETURN count(*)
+---- error
+Assertion failed: false
+-LOG WrongBeforeTheFix
+-STATEMENT ASSERT true MATCH (n:A) RETURN n.id
+---- 3
+a
+b
+c
+-STATEMENT ASSERT true MATCH (n:A) RETURN count(*)
+---- 1
+3
+-STATEMENT ASSERT 1 = 1 AS 'm' MATCH (n:A) RETURN count(*)
+---- 1
+3
+-STATEMENT WITH 1 AS x ASSERT x = 1 MATCH (n:A) RETURN count(*)
+---- 1
+3
+-STATEMENT ASSERT true WITH 1 AS y MATCH (n:A) RETURN count(*)
+---- 1
+3
+-STATEMENT ASSERT true ASSERT 2 > 1 MATCH (n:A) RETURN count(*)
+---- 1
+3
+-STATEMENT ASSERT true MATCH (n:A) WHERE n.id <> 'b' RETURN n.id
+---- 2
+a
+c
+-STATEMENT ASSERT true MATCH (n:A), (m:A) RETURN count(*)
+---- 1
+9
+-STATEMENT ASSERT true MATCH (n:A) WITH n ASSERT true MATCH (m:A) RETURN count(*)
+---- 1
+9
+-STATEMENT ASSERT true OPTIONAL MATCH (n:A) RETURN count(n)
+---- 1
+3
+
+-CASE AssertAtStatementStartThenMatchAndWrite
+-STATEMENT CREATE NODE TABLE A(id STRING, v INT64, PRIMARY KEY(id));
+---- ok
+-STATEMENT UNWIND ['a', 'b', 'c'] AS x CREATE (:A {id: x});
+---- ok
+-STATEMENT ASSERT true MATCH (n:A) CREATE (:A {id: n.id + '2'}) RETURN count(*)
+---- 1
+3
+-STATEMENT MATCH (n:A) RETURN n.id
+---- 6
+a
+a2
+b
+b2
+c
+c2
+-STATEMENT ASSERT true MATCH (n:A) WHERE n.id ENDS WITH '2' DELETE n
+---- ok
+-STATEMENT MATCH (n:A) RETURN count(*)
+---- 1
+3
+-STATEMENT WITH 1 AS x ASSERT x = 1 MATCH (n:A) SET n.v = 7
+---- ok
+-STATEMENT MATCH (n:A) RETURN n.id, n.v
+---- 3
+a|7
+b|7
+c|7
+
+-CASE AssertAtStatementStartThenMatchWithoutOptimizer
+-STATEMENT CREATE NODE TABLE A(id STRING, PRIMARY KEY(id));
+---- ok
+-STATEMENT UNWIND ['a', 'b', 'c'] AS x CREATE (:A {id: x});
+---- ok
+-STATEMENT CALL enable_plan_optimizer=false;
+---- ok
+-STATEMENT ASSERT true MATCH (n:A) RETURN count(*)
+---- 1
+3
+-STATEMENT WITH 1 AS x MATCH (n:A) RETURN count(*)
+---- 1
+3
+-STATEMENT ASSERT true UNWIND [1, 2] AS y MATCH (n:A) RETURN count(*)
+---- 1
+6

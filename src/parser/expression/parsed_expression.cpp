@@ -4,6 +4,7 @@
 #include "common/serializer/serializer.h"
 #include "parser/expression/parsed_case_expression.h"
 #include "parser/expression/parsed_function_expression.h"
+#include "parser/expression/parsed_lambda_expression.h"
 #include "parser/expression/parsed_literal_expression.h"
 #include "parser/expression/parsed_parameter_expression.h"
 #include "parser/expression/parsed_property_expression.h"
@@ -53,6 +54,9 @@ std::unique_ptr<ParsedExpression> ParsedExpression::deserialize(Deserializer& de
     case ExpressionType::FUNCTION: {
         parsedExpression = ParsedFunctionExpression::deserialize(deserializer);
     } break;
+    case ExpressionType::LAMBDA: {
+        parsedExpression = ParsedLambdaExpression::deserialize(deserializer);
+    } break;
     case ExpressionType::LITERAL: {
         parsedExpression = ParsedLiteralExpression::deserialize(deserializer);
     } break;
@@ -67,6 +71,22 @@ std::unique_ptr<ParsedExpression> ParsedExpression::deserialize(Deserializer& de
     } break;
     case ExpressionType::VARIABLE: {
         parsedExpression = ParsedVariableExpression::deserialize(deserializer);
+    } break;
+    // The parser builds these as plain ParsedExpressions, which serialize nothing of their own.
+    case ExpressionType::OR:
+    case ExpressionType::XOR:
+    case ExpressionType::AND:
+    case ExpressionType::NOT:
+    case ExpressionType::EQUALS:
+    case ExpressionType::NOT_EQUALS:
+    case ExpressionType::GREATER_THAN:
+    case ExpressionType::GREATER_THAN_EQUALS:
+    case ExpressionType::LESS_THAN:
+    case ExpressionType::LESS_THAN_EQUALS:
+    case ExpressionType::IS_NULL:
+    case ExpressionType::IS_NOT_NULL:
+    case ExpressionType::STAR: {
+        parsedExpression = std::make_unique<ParsedExpression>(type);
     } break;
     default: {
         UNREACHABLE_CODE;

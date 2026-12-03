@@ -10,7 +10,7 @@ namespace function {
 struct BaseCountFunction {
 
     struct CountState : public AggregateState {
-        inline uint32_t getStateSize() const override { return sizeof(*this); }
+        inline uint32_t getStateSize() const override { return getSizeOf(*this); }
         inline void writeToVector(common::ValueVector* outputVector, uint64_t pos) override {
             // `this` may live in a packed factorized-table tuple without alignment
             // padding; copy the count out with memcpy instead of touching `count`

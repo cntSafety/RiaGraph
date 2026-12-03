@@ -21,9 +21,11 @@ namespace function {
 
 static std::shared_ptr<FrontierTask> getFrontierTask(const main::ClientContext* context,
     const GraphRelInfo& relInfo, Graph* graph, ExtendDirection extendDirection,
-    const GDSComputeState& computeState, std::vector<std::string> propertiesToScan) {
+    const GDSComputeState& computeState, std::vector<std::string> propertiesToScan,
+    bool skipSelfLoops) {
     auto info = FrontierTaskInfo(relInfo.srcTableID, relInfo.dstTableID, relInfo.relGroupEntry,
         graph, extendDirection, *computeState.edgeCompute, std::move(propertiesToScan));
+    info.skipSelfLoops = skipSelfLoops;
     computeState.beginFrontierCompute(info.getBoundTableID(), info.getNbrTableID());
     auto numThreads = context->getMaxNumThreadForExec();
     auto sharedState =
@@ -36,10 +38,10 @@ static std::shared_ptr<FrontierTask> getFrontierTask(const main::ClientContext* 
 
 static void scheduleFrontierTask(ExecutionContext* context, const GraphRelInfo& relInfo,
     Graph* graph, ExtendDirection extendDirection, const GDSComputeState& computeState,
-    std::vector<std::string> propertiesToScan) {
+    std::vector<std::string> propertiesToScan, bool skipSelfLoops = false) {
     auto clientContext = context->clientContext;
     auto task = getFrontierTask(clientContext, relInfo, graph, extendDirection, computeState,
-        std::move(propertiesToScan));
+        std::move(propertiesToScan), skipSelfLoops);
     if (computeState.frontierPair->getState() == GDSDensityState::SPARSE) {
         task->runSparse();
         return;
@@ -57,9 +59,12 @@ static void scheduleFrontierTask(ExecutionContext* context, const GraphRelInfo& 
         ->scheduleTaskAndWaitOrError(task, context, true /* launchNewWorkerThread */);
 }
 
+// selfLoopsOnce: an undirected traversal visits a self-loop once, not once per direction. Set for
+// recursive joins, whose undirected patterns match each relationship once (openCypher, #188);
+// the algorithm entry points keep visiting both directions of a self-loop.
 static void runOneIteration(ExecutionContext* context, Graph* graph,
     ExtendDirection extendDirection, const GDSComputeState& compState,
-    const std::vector<std::string>& propertiesToScan) {
+    const std::vector<std::string>& propertiesToScan, bool selfLoopsOnce = false) {
     for (auto info : graph->getGraphEntry()->nodeInfos) {
         for (const auto& relInfo : graph->getRelInfos(info.entry->getTableID())) {
             if (context->clientContext->interrupted()) {
@@ -77,8 +82,9 @@ static void runOneIteration(ExecutionContext* context, Graph* graph,
             case ExtendDirection::BOTH: {
                 scheduleFrontierTask(context, relInfo, graph, ExtendDirection::FWD, compState,
                     propertiesToScan);
+                // Only a rel table from a node table to itself can hold self-loops.
                 scheduleFrontierTask(context, relInfo, graph, ExtendDirection::BWD, compState,
-                    propertiesToScan);
+                    propertiesToScan, selfLoopsOnce && relInfo.srcTableID == relInfo.dstTableID);
             } break;
             default:
                 UNREACHABLE_CODE;
@@ -113,7 +119,8 @@ void GDSUtils::runRecursiveJoinEdgeCompute(ExecutionContext* context, GDSCompute
         if (outputNodeMask != nullptr && compState.edgeCompute->terminate(*outputNodeMask)) {
             break;
         }
-        runOneIteration(context, graph, extendDirection, compState, propertiesToScan);
+        runOneIteration(context, graph, extendDirection, compState, propertiesToScan,
+            true /* selfLoopsOnce */);
         if (frontierPair->needSwitchToDense(
                 context->clientContext->getClientConfig()->sparseFrontierThreshold)) {
             compState.switchToDense(context, graph);

@@ -504,7 +504,6 @@
 
 # Optionally matching self-loops
 -CASE Scenario24
--SKIP
 -STATEMENT CREATE NODE TABLE `Single`(ID SERIAL, PRIMARY KEY(ID));
 ---- ok
 -STATEMENT CREATE NODE TABLE A(ID SERIAL, num INT64, PRIMARY KEY(ID));

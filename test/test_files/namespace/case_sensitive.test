@@ -1,0 +1,84 @@
+-DATASET CSV empty
+
+--
+
+# Namespace names are case-sensitive, as labels are in Cypher (RiaGraphDev#324, namespace.md,
+# section 3.1): red and RED are two namespaces, each with its own LOCAL key domain. A selector
+# naming a namespace in another casing is an error; namespace(x) returns the declared spelling,
+# so a string comparison with another casing matches nothing. Only the keyword GLOBAL, in any
+# casing, is the implicit namespace; quoted, `GLOBAL` is an ordinary name.
+
+-CASE NamesDifferingOnlyInCase
+-STATEMENT CREATE NAMESPACE red
+---- ok
+-STATEMENT CREATE NAMESPACE RED
+---- ok
+-STATEMENT CREATE NAMESPACE RED
+---- error
+Catalog exception: Namespace RED already exists.
+-STATEMENT CREATE NODE TABLE P(id INT64 LOCAL PRIMARY KEY, name STRING)
+---- ok
+-STATEMENT CREATE (:P {id: 1, name: 'lower'} IN red), (:P {id: 1, name: 'upper'} IN RED)
+---- ok
+-STATEMENT MATCH (p:P IN RED) RETURN p.name, namespace(p)
+---- 1
+upper|RED
+-STATEMENT MATCH (p:P) IN red RETURN p.name, namespace(p)
+---- 1
+lower|red
+-STATEMENT MATCH (p:P {id: 1} IN red, RED) RETURN p.name ORDER BY p.name
+---- 2
+lower
+upper
+-STATEMENT MATCH (p:P IN Red) RETURN p
+---- error
+Catalog exception: Namespace Red does not exist.
+-STATEMENT MATCH (p:P) WHERE namespace(p) = 'Red' RETURN count(*)
+---- 1
+0
+-STATEMENT MATCH (p:P) WHERE namespace(p) = 'RED' RETURN p.name
+---- 1
+upper
+-STATEMENT CREATE (:P {id: 1} IN RED)
+---- error
+Runtime exception: Duplicate LOCAL primary key in the destination namespace.
+-STATEMENT MATCH (p:P {name: 'lower'}) SET p IN RED
+---- error
+Runtime exception: Duplicate LOCAL primary key in the destination namespace.
+-STATEMENT USE NAMESPACE Red
+---- error
+Catalog exception: Namespace Red does not exist.
+-STATEMENT ALTER NAMESPACE red RENAME TO RED
+---- error
+Catalog exception: Namespace RED already exists.
+-STATEMENT ALTER NAMESPACE red RENAME TO Red
+---- ok
+-STATEMENT CALL show_namespaces() RETURN name, id ORDER BY id
+---- 3
+GLOBAL|0
+Red|1
+RED|2
+
+-CASE QuotedGlobalIsAName
+-STATEMENT CREATE NAMESPACE GLOBAL
+---- error
+Binder exception: GLOBAL is the implicit namespace and cannot be used as a named namespace.
+-STATEMENT DROP NAMESPACE global
+---- error
+Binder exception: GLOBAL is the implicit namespace and cannot be used as a named namespace.
+-STATEMENT CREATE NAMESPACE `GLOBAL`
+---- ok
+-STATEMENT CREATE NODE TABLE P(id INT64 LOCAL PRIMARY KEY)
+---- ok
+-STATEMENT CREATE (:P {id: 1} IN `GLOBAL`), (:P {id: 1} IN GLOBAL)
+---- ok
+-STATEMENT MATCH (p:P IN `GLOBAL`) RETURN namespace(p)
+---- 1
+GLOBAL
+-STATEMENT MATCH (p:P IN Global) RETURN namespace(p) IS NULL
+---- 1
+True
+-STATEMENT CALL show_namespaces() RETURN name, id ORDER BY id
+---- 2
+GLOBAL|0
+GLOBAL|1

@@ -1,6 +1,5 @@
 #pragma once
 
-#include "common/assert.h"
 #include "common/enums/subquery_type.h"
 #include "parsed_expression.h"
 #include "parser/query/graph_pattern/pattern_element.h"
@@ -25,6 +24,13 @@ public:
         patternElements = std::move(elements);
     }
     const std::vector<PatternElement>& getPatternElements() const { return patternElements; }
+    std::vector<PatternElement>& getPatternElementsUnsafe() { return patternElements; }
+    // Every node and relationship pattern, in the order written.
+    std::vector<const NodePattern*> getNodeAndRelPatterns() const;
+    // The names the patterns bind: path, node and relationship variables.
+    std::vector<std::string> getPatternVariableNames() const;
+    // The relationship and node variables of its recursive relationships, (r, n | ...).
+    std::vector<std::string> getRecursivePatternVariableNames() const;
 
     void setWhereClause(std::unique_ptr<ParsedExpression> expression) {
         whereClause = std::move(expression);
@@ -37,14 +43,17 @@ public:
     bool hasHint() const { return hintRoot != nullptr; }
     std::shared_ptr<JoinHintNode> getHint() const { return hintRoot; }
 
-    static std::unique_ptr<ParsedSubqueryExpression> deserialize(common::Deserializer&) {
-        UNREACHABLE_CODE;
-    }
+    static std::unique_ptr<ParsedSubqueryExpression> deserialize(
+        common::Deserializer& deserializer);
 
-    std::unique_ptr<ParsedExpression> copy() const override { UNREACHABLE_CODE; }
+    // A lambda body is copied into its bound LambdaExpression, a macro body into the catalog and
+    // out of it for every call, and a macro argument into each place the body uses it. A
+    // subquery in any of them is copied with its patterns, and a macro body is serialized with
+    // them. The hint is not modified after parsing, so the copy shares it.
+    std::unique_ptr<ParsedExpression> copy() const override;
 
 private:
-    void serializeInternal(common::Serializer&) const override { UNREACHABLE_CODE; }
+    void serializeInternal(common::Serializer& serializer) const override;
 
 private:
     common::SubqueryType subqueryType;

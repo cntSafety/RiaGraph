@@ -71,14 +71,72 @@ void TopKBuffer::init(storage::MemoryManager* memoryManager_, uint64_t skipNumbe
 }
 
 void TopKBuffer::append(const std::vector<common::ValueVector*>& keyVectors,
-    const std::vector<common::ValueVector*>& payloadVectors) {
+    const std::vector<common::ValueVector*>& payloadVectors,
+    const std::vector<common::DataChunkState*>& unflatPayloadStates) {
     auto originalSelState = keyVectors[0]->state->getSelVectorShared();
     if (hasBoundaryValue && !compareBoundaryValue(keyVectors)) {
         keyVectors[0]->state->setSelVector(originalSelState);
         return;
     }
-    sortState->append(keyVectors, payloadVectors);
+    if (unflatPayloadStates.empty()) {
+        sortState->append(keyVectors, payloadVectors);
+    } else {
+        appendPayloadRows(keyVectors, payloadVectors, unflatPayloadStates);
+    }
     keyVectors[0]->state->setSelVector(originalSelState);
+}
+
+// The keys are flat and some payload groups are not: the chunk is one key value and the cross
+// product of those groups in output rows. SKIP and LIMIT count output rows, so the sort state
+// gets one row per output row -- kept as one row, the chunk answered LIMIT 2 with 2 x 2 rows
+// and SKIP 1 skipped all of them (#248). Doing it here rather than with a flatten below the
+// operator leaves one boundary check per chunk, made by the caller, and bounds the rows taken
+// from a chunk: they tie on every key, so no more than skip + limit of them can be output.
+void TopKBuffer::appendPayloadRows(const std::vector<common::ValueVector*>& keyVectors,
+    const std::vector<common::ValueVector*>& payloadVectors,
+    const std::vector<common::DataChunkState*>& unflatPayloadStates) {
+    const auto numGroups = unflatPayloadStates.size();
+    while (payloadRowSelVectors.size() < numGroups) {
+        auto selVector = std::make_shared<SelectionVector>(DEFAULT_VECTOR_CAPACITY);
+        selVector->setToFiltered(1 /* size */);
+        payloadRowSelVectors.push_back(std::move(selVector));
+    }
+    payloadSelVectors.clear();
+    for (auto* state : unflatPayloadStates) {
+        if (state->getSelVector().getSelSize() == 0) {
+            return;
+        }
+        payloadSelVectors.push_back(state->getSelVectorShared());
+    }
+    payloadRowCursors.assign(numGroups, 0);
+    // Each group shows one row at a time, as it would above a flatten.
+    for (auto i = 0u; i < numGroups; ++i) {
+        (*payloadRowSelVectors[i])[0] = (*payloadSelVectors[i])[0];
+        unflatPayloadStates[i]->setSelVector(payloadRowSelVectors[i]);
+        unflatPayloadStates[i]->setToFlat();
+    }
+    const auto maxNumRows = limit > UINT64_MAX - skip ? UINT64_MAX : skip + limit;
+    for (uint64_t numRows = 0; numRows < maxNumRows; ++numRows) {
+        sortState->append(keyVectors, payloadVectors);
+        // The next row of the cross product: advance the first group that has a row left.
+        auto groupIdx = 0u;
+        for (; groupIdx < numGroups; ++groupIdx) {
+            auto& cursor = payloadRowCursors[groupIdx];
+            cursor = cursor + 1 < payloadSelVectors[groupIdx]->getSelSize() ? cursor + 1 : 0;
+            (*payloadRowSelVectors[groupIdx])[0] = (*payloadSelVectors[groupIdx])[cursor];
+            if (cursor != 0) {
+                break;
+            }
+        }
+        if (groupIdx == numGroups) {
+            break;
+        }
+    }
+    for (auto i = 0u; i < numGroups; ++i) {
+        unflatPayloadStates[i]->setSelVector(payloadSelVectors[i]);
+        unflatPayloadStates[i]->setToUnflat();
+    }
+    payloadSelVectors.clear();
 }
 
 void TopKBuffer::reduce() {
@@ -117,21 +175,19 @@ void TopKBuffer::merge(TopKBuffer* other) {
 }
 
 void TopKBuffer::initVectors() {
+    // Every column of a TOP_K's table is flat (PlanMapper::mapOrderBy), so reduce() and merge()
+    // can move a vector of rows per scan. Flat vectors here made them move one row per scan.
     auto payloadUnflatState = std::make_shared<common::DataChunkState>();
-    auto payloadFlatState = common::DataChunkState::getSingleValueDataChunkState();
     auto lastPayloadUnflatState = std::make_shared<common::DataChunkState>();
-    auto lastPayloadFlatState = common::DataChunkState::getSingleValueDataChunkState();
+    payloadUnflatState->getSelVectorUnsafe().setSelSize(0);
+    lastPayloadUnflatState->getSelVectorUnsafe().setSelSize(0);
     for (auto i = 0u; i < orderByDataInfo->payloadTypes.size(); i++) {
         auto type = &orderByDataInfo->payloadTypes[i];
         auto payloadVec = std::make_unique<common::ValueVector>(type->copy(), memoryManager);
         auto lastPayloadVec = std::make_unique<common::ValueVector>(type->copy(), memoryManager);
-        if (orderByDataInfo->payloadTableSchema.getColumn(i)->isFlat()) {
-            payloadVec->setState(payloadFlatState);
-            lastPayloadVec->setState(lastPayloadFlatState);
-        } else {
-            payloadVec->setState(payloadUnflatState);
-            lastPayloadVec->setState(lastPayloadUnflatState);
-        }
+        DASSERT(orderByDataInfo->payloadTableSchema.getColumn(i)->isFlat());
+        payloadVec->setState(payloadUnflatState);
+        lastPayloadVec->setState(lastPayloadUnflatState);
         payloadVecsToScan.push_back(payloadVec.get());
         lastPayloadVecsToScan.push_back(lastPayloadVec.get());
         tmpVectors.push_back(std::move(payloadVec));
@@ -180,6 +236,10 @@ void TopKBuffer::initCompareFuncs() {
 }
 
 void TopKBuffer::setBoundaryValue() {
+    // Nothing was scanned (LIMIT 0): there is no last row to take a boundary from.
+    if (lastKeyVecsToScan[0]->state->getSelVector().getSelSize() == 0) {
+        return;
+    }
     for (auto i = 0u; i < boundaryVecs.size(); i++) {
         auto boundaryVec = boundaryVecs[i].get();
         auto dstData = boundaryVec->getData() +
@@ -205,8 +265,13 @@ bool TopKBuffer::compareBoundaryValue(const std::vector<common::ValueVector*>& k
 
 bool TopKBuffer::compareFlatKeys(idx_t vectorIdxToCompare, std::vector<ValueVector*> keyVectors) {
     DASSERT(!keyVectors.empty());
-    auto selVector = std::make_shared<common::SelectionVector>(common::DEFAULT_VECTOR_CAPACITY);
-    selVector->setToFiltered();
+    // Called once per input row when the keys are flat: one vector for all of them.
+    if (flatCompareSelVector == nullptr) {
+        flatCompareSelVector =
+            std::make_shared<common::SelectionVector>(common::DEFAULT_VECTOR_CAPACITY);
+        flatCompareSelVector->setToFiltered();
+    }
+    auto& selVector = flatCompareSelVector;
 
     if (vectorIdxToCompare < keyVectors.size() - 1 &&
         equalsFuncs[vectorIdxToCompare](*keyVectors[vectorIdxToCompare],
@@ -255,8 +320,9 @@ void TopKLocalState::init(const OrderByDataInfo& orderByDataInfo,
 
 // NOLINTNEXTLINE(readability-make-member-function-const): Semantically non-const.
 void TopKLocalState::append(const std::vector<common::ValueVector*>& keyVectors,
-    const std::vector<common::ValueVector*>& payloadVectors) {
-    buffer->append(keyVectors, payloadVectors);
+    const std::vector<common::ValueVector*>& payloadVectors,
+    const std::vector<common::DataChunkState*>& unflatPayloadStates) {
+    buffer->append(keyVectors, payloadVectors, unflatPayloadStates);
     buffer->reduce();
 }
 
@@ -272,6 +338,10 @@ void TopK::initLocalStateInternal(ResultSet* resultSet, ExecutionContext* contex
     for (auto& dataPos : info.keysPos) {
         orderByVectors.push_back(resultSet->getValueVector(dataPos).get());
     }
+    unflatPayloadStates.clear();
+    for (auto chunkPos : unflatPayloadChunksPos) {
+        unflatPayloadStates.push_back(resultSet->dataChunks[chunkPos]->state.get());
+    }
 }
 
 void TopK::initGlobalStateInternal(ExecutionContext* context) {
@@ -282,7 +352,7 @@ void TopK::initGlobalStateInternal(ExecutionContext* context) {
 void TopK::executeInternal(ExecutionContext* context) {
     while (children[0]->getNextTuple(context)) {
         for (auto i = 0u; i < resultSet->multiplicity; i++) {
-            localState.append(orderByVectors, payloadVectors);
+            localState.append(orderByVectors, payloadVectors, unflatPayloadStates);
         }
     }
     localState.finalize();

@@ -1,0 +1,103 @@
+-DATASET CSV empty
+
+--
+
+# The binder replaces label(t) of a single-label t, length(p) of a fixed-length path, keys(n),
+# label(NULL), namespace(NULL) and NOT true by the literal of their value. An unaliased result
+# column was then named by that value, or "" for NULL. It is named by the expression as written,
+# as in Neo4j (#215).
+
+-CASE FoldedColumnName
+-STATEMENT CREATE NODE TABLE T(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE NODE TABLE P(id INT64 PRIMARY KEY);
+---- ok
+-STATEMENT CREATE REL TABLE R(FROM P TO P);
+---- ok
+-STATEMENT CREATE (:T {id: 1});
+---- ok
+-STATEMENT CREATE (:P {id: 1})-[:R]->(:P {id: 2});
+---- ok
+-LOG Label
+-CHECK_ORDER
+-CHECK_COLUMN_NAMES
+-STATEMENT MATCH (t:T) RETURN label(t), label(NULL);
+---- 2
+label(t)|label(NULL)
+T|
+-LOG LabelAsTyped
+-CHECK_COLUMN_NAMES
+-STATEMENT MATCH (t:T) RETURN LABEL( t ), labels(t);
+---- 2
+LABEL( t )|labels(t)
+T|T
+-LOG RelLabel
+-CHECK_COLUMN_NAMES
+-STATEMENT MATCH ()-[r:R]->() RETURN label(r);
+---- 2
+label(r)
+R
+-LOG Length
+-CHECK_COLUMN_NAMES
+-STATEMENT MATCH p = (:P)-[:R]->(:P) RETURN length(p);
+---- 2
+length(p)
+1
+-LOG NamespaceNull
+-CHECK_COLUMN_NAMES
+-STATEMENT MATCH (t:T) RETURN namespace(NULL), namespace(t);
+---- 2
+namespace(NULL)|NAMESPACE(t._ID)
+|
+-LOG Keys
+-CHECK_COLUMN_NAMES
+-STATEMENT MATCH (t:T) RETURN keys(t), keys(NULL);
+---- 2
+keys(t)|keys(NULL)
+[id]|
+-LOG BooleanSimplification
+-CHECK_COLUMN_NAMES
+-STATEMENT RETURN NOT true, true AND false, CASE WHEN true THEN 1 ELSE 2 END;
+---- 2
+NOT true|true AND false|CASE WHEN true THEN 1 ELSE 2 END
+False|False|1
+-LOG InsideAnExpression
+-CHECK_COLUMN_NAMES
+-STATEMENT MATCH (t:T) RETURN label(t) + 'x', label(t) IS NULL;
+---- 2
++(label(t),x)|IS_NULL(label(t))
+Tx|False
+-LOG Aliased
+-CHECK_COLUMN_NAMES
+-STATEMENT MATCH (t:T) RETURN label(t) AS l, label(NULL) AS n;
+---- 2
+l|n
+T|
+-LOG AfterWith
+-CHECK_COLUMN_NAMES
+-STATEMENT MATCH (t:T) WITH t RETURN label(t);
+---- 2
+label(t)
+T
+-LOG WithItemStillNeedsAnAlias
+-STATEMENT MATCH (t:T) WITH label(t) RETURN 1;
+---- error
+Binder exception: Expression in WITH must be aliased (use AS).
+-LOG OrderBy
+-CHECK_COLUMN_NAMES
+-STATEMENT MATCH (t:T) RETURN DISTINCT label(t) ORDER BY label(t);
+---- 2
+label(t)
+T
+-LOG Aggregate
+-CHECK_COLUMN_NAMES
+-STATEMENT MATCH (t:T) RETURN label(t), count(*);
+---- 2
+label(t)|COUNT_STAR()
+T|1
+-LOG LiteralsAsWritten
+-CHECK_COLUMN_NAMES
+-STATEMENT RETURN 1, 'a', 1 + 1;
+---- 2
+1|a|+(1,1)
+1|a|2

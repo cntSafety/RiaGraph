@@ -3,7 +3,6 @@
 #include "common/constants.h"
 #include "common/exception/catalog.h"
 #include "common/mask.h"
-#include "common/string_utils.h"
 #include "function/comparison/simd_filter.h"
 #include "main/client_context.h"
 #include "storage/partition_storage_registry.h"
@@ -26,10 +25,12 @@ std::string groupKey(common::table_id_t tableID, uint64_t groupIndex) {
     return "M/" + std::to_string(tableID) + "/" + std::to_string(groupIndex);
 }
 
+// Names match exactly, as labels do in Cypher (RiaGraphDev#324). The implicit namespace has no
+// name: only the keyword GLOBAL denotes it, and the binder rejects that keyword where a name is
+// defined, so a quoted `GLOBAL` or `global` is an ordinary name here.
 void validateNamedNamespace(const std::string& name) {
-    if (name.empty() || common::StringUtils::caseInsensitiveEquals(name, "GLOBAL")) {
-        throw common::CatalogException(
-            "GLOBAL is the implicit namespace and cannot be used as a named namespace.");
+    if (name.empty()) {
+        throw common::CatalogException("A namespace name must not be empty.");
     }
 }
 
@@ -46,6 +47,7 @@ void invalidateLocalNamespacePlans(transaction::Transaction* transaction) {
 
 NamespaceCatalog::NamespaceCatalog(Catalog* owner)
     : owner{owner}, entries{std::make_unique<CatalogSet>(owner)} {
+    entries->matchNamesExactly();
     entries->enableNamespaceLookup();
     entries->getNextOID(); // Reserve zero for the implicit global namespace.
 }
@@ -62,6 +64,16 @@ common::namespace_id_t NamespaceCatalog::resolve(const transaction::Transaction*
         throw common::CatalogException("Namespace " + name + " does not exist.");
     }
     return entries->getEntry(transaction, namespaceKey(name))->getOID();
+}
+
+std::optional<common::namespace_id_t> NamespaceCatalog::find(
+    const transaction::Transaction* transaction, const std::string& name) const {
+    // The empty name is never defined, so it finds nothing here.
+    const auto key = namespaceKey(name);
+    if (!entries->containsEntry(transaction, key)) {
+        return std::nullopt;
+    }
+    return entries->getEntry(transaction, key)->getOID();
 }
 
 std::string NamespaceCatalog::getName(const transaction::Transaction* transaction,
@@ -99,21 +111,31 @@ void NamespaceCatalog::drop(transaction::Transaction* transaction, const std::st
         throw common::CatalogException("Namespace " + name + " does not exist.");
     }
     const auto id = resolve(transaction, name);
+    // The entries iterate in hash order, which differs between standard libraries. Collect both
+    // blocking reasons before throwing, so a namespace blocked twice reports the table policy
+    // first on every platform (RiaGraphDev#227).
+    bool referencedByPolicy = false;
+    bool containsElements = false;
     for (const auto& [_, entry] : entries->getEntries(transaction)) {
         if (entry->getType() == CatalogEntryType::NAMESPACE_POLICY_ENTRY) {
             const auto& policy = entry->constCast<NamespaceCatalogEntry>();
             if (!policy.allowed.isUnrestricted() && policy.allowed.contains(id)) {
-                throw common::CatalogException(
-                    "Namespace " + name + " is referenced by a table policy.");
+                referencedByPolicy = true;
+                break;
             }
         } else if (entry->getType() == CatalogEntryType::NAMESPACE_MEMBERSHIP_ENTRY) {
             const auto& group = entry->constCast<NamespaceCatalogEntry>();
             if (group.memberships && std::find(group.memberships->begin(), group.memberships->end(),
                                          id) != group.memberships->end()) {
-                throw common::CatalogException(
-                    "Namespace " + name + " still contains graph elements.");
+                containsElements = true;
             }
         }
+    }
+    if (referencedByPolicy) {
+        throw common::CatalogException("Namespace " + name + " is referenced by a table policy.");
+    }
+    if (containsElements) {
+        throw common::CatalogException("Namespace " + name + " still contains graph elements.");
     }
     entries->dropEntry(transaction, namespaceKey(name), id);
     invalidateLocalNamespacePlans(transaction);
@@ -327,7 +349,7 @@ void NamespaceCatalog::serializeSnapshot(common::Serializer& serializer,
 }
 
 void NamespaceCatalog::deserialize(common::Deserializer& deserializer) {
-    entries = CatalogSet::deserialize(owner, deserializer);
+    entries = CatalogSet::deserialize(owner, deserializer, true /* exactNames */);
     entries->enableNamespaceLookup();
     for (const auto& [_, entry] : entries->getEntries(&transaction::DUMMY_CHECKPOINT_TRANSACTION)) {
         if (entry->getType() != CatalogEntryType::NAMESPACE_MEMBERSHIP_ENTRY) {

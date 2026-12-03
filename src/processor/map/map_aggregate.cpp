@@ -343,9 +343,10 @@ static FactorizedTableSchema getFactorizedTableSchema(const expression_vector& f
         auto size = LogicalTypeUtils::getRowLayoutSize(payload->dataType);
         tableSchema.appendColumn(ColumnSchema(isUnFlat, groupID, size));
     }
+    // The states are used in place (#58); every other column is read and written with memcpy.
     for (auto& aggregateFunc : aggregateFunctions) {
-        tableSchema.appendColumn(
-            ColumnSchema(isUnFlat, groupID, aggregateFunc.getAggregateStateSize()));
+        tableSchema.appendColumn(ColumnSchema(isUnFlat, groupID,
+            aggregateFunc.getAggregateStateSize(), AggregateState::ALIGNMENT));
     }
     tableSchema.appendColumn(ColumnSchema(isUnFlat, groupID, sizeof(hash_t)));
     return tableSchema;

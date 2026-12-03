@@ -1,0 +1,84 @@
+-DATASET CSV empty
+
+--
+
+# A MATCH of disconnected patterns after an earlier clause is joined onto that clause one
+# pattern at a time (RiaGraphDev#221): each pattern takes the predicates it can evaluate
+# with what is already bound, and a predicate over several patterns waits for all of them.
+# These cases pin the results of that split; the buffer-pool side is in
+# test/planner/disconnected_match_test.cpp.
+-CASE UnwindDisconnectedMatch
+-STATEMENT CREATE NODE TABLE N(id INT64 PRIMARY KEY, v INT64);
+---- ok
+-STATEMENT CREATE NODE TABLE M(name STRING PRIMARY KEY, v INT64);
+---- ok
+-STATEMENT CREATE REL TABLE R(FROM N TO N);
+---- ok
+-STATEMENT UNWIND range(1, 6) AS i CREATE (:N {id: i, v: i * 10});
+---- ok
+-STATEMENT CREATE (:M {name: 'a', v: 10}), (:M {name: 'b', v: 20});
+---- ok
+-STATEMENT MATCH (x:N), (y:N) WHERE y.id = x.id + 1 CREATE (x)-[:R]->(y);
+---- ok
+
+# Both patterns keyed by the loop variable, one of them through an expression.
+-STATEMENT UNWIND [1, 3, 6] AS i MATCH (a:N {id: i}), (b:N {id: i + 1}) RETURN a.id, b.id ORDER BY a.id;
+---- 2
+1|2
+3|4
+
+# The patterns in the other order, and a predicate that spans both.
+-STATEMENT UNWIND range(1, 5) AS i MATCH (b:N {id: i + 1}), (a:N {id: i}) WHERE a.v + b.v > 50 RETURN a.id, b.id ORDER BY a.id;
+---- 3
+3|4
+4|5
+5|6
+
+# One pattern correlated, one not: the uncorrelated one is still a cross product.
+-STATEMENT UNWIND [2] AS i MATCH (a:N {id: i}), (m:M) RETURN a.id, m.name ORDER BY m.name;
+---- 2
+2|a
+2|b
+
+# A pattern that reaches the earlier clause through a property of another pattern only.
+-STATEMENT UNWIND [1, 2] AS i MATCH (m:M), (a:N {id: i}) WHERE m.v = a.v RETURN i, m.name ORDER BY i;
+---- 2
+1|a
+2|b
+
+# A node bound by the earlier clause, extended in one pattern; a second pattern by key.
+-STATEMENT MATCH (x:N {id: 2}) WITH x MATCH (x)-[:R]->(y:N), (z:N {id: x.id + 3}) RETURN x.id, y.id, z.id;
+---- 1
+2|3|5
+
+# A relationship pattern next to a node pattern, both tied to the loop variable.
+-STATEMENT UNWIND [1, 4] AS i MATCH (a:N {id: i})-[:R]->(b:N), (c:N {id: i + 2}) RETURN a.id, b.id, c.id ORDER BY a.id;
+---- 2
+1|2|3
+4|5|6
+
+# Three patterns, the last one tied only to the second.
+-STATEMENT UNWIND [1] AS i MATCH (a:N {id: i}), (b:N {id: i + 1}), (c:N) WHERE c.v = b.v + 10 RETURN a.id, b.id, c.id;
+---- 1
+1|2|3
+
+# A row with no match in one pattern drops out.
+-STATEMENT UNWIND [0, 5, 6] AS i MATCH (a:N {id: i}), (b:N {id: i + 1}) RETURN a.id, b.id;
+---- 1
+5|6
+
+# A write in the earlier clause: the patterns still see the rows it made.
+-STATEMENT CREATE (:N {id: 7, v: 70}) WITH 7 AS i MATCH (a:N {id: i - 1}), (b:N {id: i}) CREATE (a)-[:R]->(b);
+---- ok
+-STATEMENT MATCH (a:N {id: 6})-[:R]->(b:N) RETURN b.id;
+---- 1
+7
+
+# The reported statement shape, writing one edge per row.
+-STATEMENT UNWIND range(1, 3) AS i MATCH (a:N {id: i}), (b:N {id: i + 2}) CREATE (a)-[:R]->(b);
+---- ok
+-STATEMENT MATCH (a:N)-[:R]->(b:N) WHERE b.id = a.id + 2 RETURN a.id, b.id ORDER BY a.id;
+---- 3
+1|3
+2|4
+3|5

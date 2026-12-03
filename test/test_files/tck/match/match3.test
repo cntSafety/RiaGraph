@@ -143,7 +143,6 @@
 # Undirected match in self-relationship graph
 # Undirected match of self-relationship in self-relationship graph
 -CASE Scenario11&12
--SKIP
 -STATEMENT CREATE NODE TABLE A(ID SERIAL, PRIMARY KEY(ID));
 ---- ok
 -STATEMENT CREATE REL TABLE LOOP(FROM A TO A);
@@ -177,6 +176,8 @@
 # Mixing directed and undirected pattern parts with self-relationship, simple
 # Mixing directed and undirected pattern parts with self-relationship, undirected
 -CASE Scenario15&16
+# Still skipped after #188: the self-loop now matches once, but RiaGraph does not enforce
+# relationship uniqueness within a pattern, so r2 can rebind r1's T1 (an extra A-T1-Looper-T1-A).
 -SKIP
 -STATEMENT CREATE NODE TABLE A(ID SERIAL, PRIMARY KEY(ID));
 ---- ok

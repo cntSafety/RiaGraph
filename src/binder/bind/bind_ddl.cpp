@@ -35,8 +35,10 @@
 #include "parser/ddl/create_table_info.h"
 #include "parser/ddl/create_type.h"
 #include "parser/ddl/drop.h"
+#include "parser/expression/parsed_expression_visitor.h"
 #include "parser/expression/parsed_function_expression.h"
 #include "parser/expression/parsed_literal_expression.h"
+#include "parser/expression/parsed_parameter_expression.h"
 #include "storage/index/art_index.h"
 #include "storage/index/hash_index.h"
 #include "storage/storage_manager.h"
@@ -111,6 +113,26 @@ std::unique_ptr<ParsedExpression> Binder::resolvePropertyDefault(ParsedExpressio
     } else {
         if (type.getLogicalTypeID() == LogicalTypeID::SERIAL) {
             throw BinderException("No DEFAULT value should be set for SERIAL columns");
+        }
+        // The default is stored in the catalog and evaluated by later statements, where a
+        // parameter of this one has no value. Reject it whether or not a value was supplied.
+        auto collector = ParsedParamExprCollector();
+        collector.visit(parsedDefault);
+        if (collector.hasParamExprs()) {
+            auto parameterName = collector.getParamExprs()[0]
+                                     ->constCast<ParsedParameterExpression>()
+                                     .getParameterName();
+            throw BinderException(
+                std::format("Cannot use parameter ${} in the DEFAULT value of property {}.",
+                    parameterName, propertyName));
+        }
+        // A default is evaluated row by row when a statement inserts, where no subquery can be
+        // planned.
+        auto subqueryCollector = ParsedSubqueryExprCollector();
+        subqueryCollector.visit(parsedDefault);
+        if (subqueryCollector.hasSubqueryExprs()) {
+            throw BinderException(std::format(
+                "Cannot use a subquery in the DEFAULT value of property {}.", propertyName));
         }
         return parsedDefault->copy();
     }

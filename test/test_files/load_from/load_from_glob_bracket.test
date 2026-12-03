@@ -1,0 +1,71 @@
+-DATASET CSV EMPTY
+
+--
+
+# File globs translate bracket expressions the way CPython's fnmatch does. A set difference
+# ("[a--b]") used to read past a string literal in the vendored translator and produced a regex
+# RE2 rejects (RiaGraphDev#241). Each file holds its own name character.
+
+-CASE LoadFromGlobBracket
+-STATEMENT COPY (RETURN 'a' AS f) TO "${DATABASE_PATH}/ga.csv";
+---- ok
+-STATEMENT COPY (RETURN 'b' AS f) TO "${DATABASE_PATH}/gb.csv";
+---- ok
+-STATEMENT COPY (RETURN 'c' AS f) TO "${DATABASE_PATH}/gc.csv";
+---- ok
+-STATEMENT COPY (RETURN '-' AS f) TO "${DATABASE_PATH}/g-.csv";
+---- ok
+-STATEMENT COPY (RETURN '^' AS f) TO "${DATABASE_PATH}/g^.csv";
+---- ok
+-LOG SetDifference
+-STATEMENT LOAD FROM "${DATABASE_PATH}/g[a--b].csv" RETURN *;
+---- 1
+b
+-STATEMENT LOAD FROM "${DATABASE_PATH}/g[a--c].csv" RETURN *;
+---- 1
+c
+-STATEMENT LOAD FROM "${DATABASE_PATH}/g[!--].csv" RETURN *;
+---- 4
+a
+b
+c
+^
+-STATEMENT LOAD FROM "${DATABASE_PATH}/g[--b].csv" RETURN *;
+---- 4
+-
+^
+a
+b
+-LOG PlainRangesAndLiterals
+-STATEMENT LOAD FROM "${DATABASE_PATH}/g[a-b].csv" RETURN *;
+---- 2
+a
+b
+-STATEMENT LOAD FROM "${DATABASE_PATH}/g[!a-b].csv" RETURN *;
+---- 3
+-
+^
+c
+-STATEMENT LOAD FROM "${DATABASE_PATH}/g[a-].csv" RETURN *;
+---- 2
+-
+a
+-STATEMENT LOAD FROM "${DATABASE_PATH}/g[-a].csv" RETURN *;
+---- 2
+-
+a
+-STATEMENT LOAD FROM "${DATABASE_PATH}/g[^a].csv" RETURN *;
+---- 2
+^
+a
+-STATEMENT LOAD FROM "${DATABASE_PATH}/g[]a].csv" RETURN *;
+---- 1
+a
+-LOG EmptyRangeMatchesNothing
+-STATEMENT LOAD FROM "${DATABASE_PATH}/g[z-a].csv" RETURN *;
+---- error(regex)
+^Binder exception: No file found that matches the pattern: .*/g\[z-a\]\.csv\.$
+-LOG FuzzReproducer
+-STATEMENT LOAD FROM "[a--b]yyyyyyyyyyyy" RETURN *;
+---- error
+Binder exception: No file found that matches the pattern: [a--b]yyyyyyyyyyyy.

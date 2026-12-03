@@ -1,0 +1,192 @@
+-DATASET CSV empty
+
+--
+
+# cntSafety/RiaGraph#219: UNION combines the type of each column over its branches, the way a
+# list literal combines its elements, and casts every branch to the combined type. Neo4j returns
+# the values unchanged; a statically typed column takes the combined type instead (1 becomes 1.0
+# next to a DOUBLE). Types that do not combine stay a binder error.
+
+-CASE UnionTypeCoercionMaps
+
+-LOG UnionAllReorderedKeys
+-STATEMENT RETURN {a: 1, b: 2} AS m UNION ALL RETURN {b: 3, a: 4} AS m
+---- 2
+{a: 1, b: 2}
+{a: 4, b: 3}
+-STATEMENT RETURN {a: 1, b: 2} AS m UNION ALL RETURN {b: 3, a: 4} AS m UNION ALL RETURN {b: 5, a: 6} AS m
+---- 3
+{a: 1, b: 2}
+{a: 4, b: 3}
+{a: 6, b: 5}
+
+-LOG UnionReorderedKeysDeduplicates
+-STATEMENT RETURN {a: 1, b: 2} AS m UNION RETURN {b: 2, a: 1} AS m
+---- 1
+{a: 1, b: 2}
+-STATEMENT RETURN {a: 1, b: 2} AS m UNION RETURN {b: 1, a: 2} AS m
+---- 2
+{a: 1, b: 2}
+{a: 2, b: 1}
+
+-LOG UnionAllDifferentKeySets
+-STATEMENT RETURN {a: 1} AS m UNION ALL RETURN {b: 2} AS m
+---- 2
+{a: 1, b: }
+{a: , b: 2}
+
+-LOG UnionAllNonConstantMaps
+-STATEMENT UNWIND [1, 2] AS i RETURN {a: i, b: i * 10} AS m UNION ALL UNWIND [3] AS i RETURN {b: i * 10, a: i} AS m
+---- 3
+{a: 1, b: 10}
+{a: 2, b: 20}
+{a: 3, b: 30}
+# The combined map lists its keys in first-occurrence order, as for a list literal.
+-STATEMENT UNWIND [{b: 2, a: 1}] AS m RETURN m UNION ALL RETURN {a: 3, b: 4} AS m
+---- 2
+{b: 2, a: 1}
+{b: 4, a: 3}
+-STATEMENT UNWIND [1] AS i RETURN {a: i} AS m UNION ALL UNWIND [2] AS i RETURN {b: 'x', a: i} AS m
+---- 2
+{a: 1, b: }
+{a: 2, b: x}
+-STATEMENT RETURN {v: null} AS m UNION ALL RETURN {v: 1} AS m
+---- 2
+{v: }
+{v: 1}
+-STATEMENT UNWIND [1] AS i RETURN {a: i, b: i + 1} AS m UNION RETURN {b: 2, a: 1} AS m
+---- 1
+{a: 1, b: 2}
+
+-CASE UnionTypeCoercionScalars
+
+-LOG UnionIntegerAndDouble
+-STATEMENT RETURN 1 AS x UNION RETURN 1.5 AS x
+---- 2
+1.000000
+1.500000
+-STATEMENT RETURN 1.5 AS x UNION ALL RETURN 1 AS x
+---- 2
+1.500000
+1.000000
+-STATEMENT RETURN 1 AS x UNION RETURN 1.0 AS x
+---- 1
+1.000000
+-STATEMENT RETURN [1] AS l UNION ALL RETURN [1.5] AS l
+---- 2
+[1.000000]
+[1.500000]
+
+-LOG UnionNullColumn
+-STATEMENT RETURN NULL AS x UNION ALL RETURN 1 AS x
+---- 2
+
+1
+-STATEMENT RETURN 1 AS x UNION ALL RETURN NULL AS x
+---- 2
+1
+
+-STATEMENT RETURN NULL AS x UNION RETURN 1 AS x UNION RETURN NULL AS x
+---- 2
+
+1
+
+-LOG UnionThreeBranches
+-STATEMENT RETURN 1 AS x, 'a' AS y UNION ALL RETURN 2.5 AS x, 'b' AS y UNION ALL RETURN 3 AS x, 'c' AS y
+---- 3
+1.000000|a
+2.500000|b
+3.000000|c
+-STATEMENT RETURN 1 AS x UNION RETURN 2.5 AS x UNION RETURN 1 AS x
+---- 2
+1.000000
+2.500000
+
+-LOG UnionTableColumns
+-STATEMENT CREATE NODE TABLE P(id INT64, age INT64, score DOUBLE, name STRING, PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE (:P {id: 1, age: 30, score: 0.5, name: 'Alice'}), (:P {id: 2, age: 40, score: 30.0, name: 'Bob'})
+---- ok
+-STATEMENT MATCH (p:P) RETURN p.age AS v UNION MATCH (p:P) RETURN p.score AS v
+---- 3
+0.500000
+30.000000
+40.000000
+-STATEMENT MATCH (p:P) RETURN p.age AS v ORDER BY v LIMIT 1 UNION ALL MATCH (p:P) RETURN p.score AS v ORDER BY v DESC LIMIT 1
+---- 2
+30.000000
+30.000000
+-STATEMENT MATCH (p:P) RETURN count(*) AS v UNION ALL RETURN 2.5 AS v
+---- 2
+2.000000
+2.500000
+-STATEMENT MATCH (p:P) RETURN p.id AS id, p.age AS v UNION ALL MATCH (p:P) RETURN p.id AS id, p.score AS v
+---- 4
+1|30.000000
+2|40.000000
+1|0.500000
+2|30.000000
+
+-CASE UnionTypeCoercionNullInNonConstantMap
+
+# cntSafety/RiaGraph#321: a map that is not a constant types a NULL value as STRING. Its
+# column casts to the combined type all the same, because the field holds only NULLs.
+-LOG UnionAllNullValueInNonConstantMap
+-STATEMENT UNWIND [1] AS i RETURN {a: i, b: NULL} AS m UNION ALL RETURN {a: 2, b: 3} AS m
+---- 2
+{a: 1, b: }
+{a: 2, b: 3}
+-STATEMENT RETURN {a: 2, b: 3} AS m UNION ALL UNWIND [1, 4] AS i RETURN {a: i, b: NULL} AS m
+---- 3
+{a: 2, b: 3}
+{a: 1, b: }
+{a: 4, b: }
+-STATEMENT UNWIND [1] AS i RETURN {a: i, b: NULL} AS m UNION ALL RETURN {a: 2, b: 3} AS m UNION ALL UNWIND [5] AS j RETURN {b: j * 1.5, a: NULL} AS m
+---- 3
+{a: 1, b: }
+{a: 2, b: 3.000000}
+{a: , b: 7.500000}
+-LOG UnionAllNullValueInNestedNonConstantMap
+-STATEMENT UNWIND [1] AS i RETURN {a: i, b: {c: NULL, d: i}} AS m UNION ALL RETURN {a: 2, b: {c: [3], d: 4}} AS m
+---- 2
+{a: 1, b: {c: , d: 1}}
+{a: 2, b: {c: [3], d: 4}}
+-LOG UnionNullValueDeduplicates
+-STATEMENT UNWIND [1, 1] AS i RETURN {a: i, b: NULL} AS m UNION UNWIND [1] AS i RETURN {a: i, b: CAST(NULL AS INT64)} AS m
+---- 1
+{a: 1, b: }
+-LOG UnionAllNullValueThroughWith
+-STATEMENT UNWIND [1] AS i WITH {a: i, b: NULL} AS m RETURN m UNION ALL RETURN {a: 2, b: 3} AS m
+---- 2
+{a: 1, b: }
+{a: 2, b: 3}
+-LOG UnionAllStringValueStaysAnError
+-STATEMENT UNWIND ['x'] AS s RETURN {a: 1, b: s} AS m UNION ALL RETURN {a: 2, b: 3} AS m
+---- error
+Binder exception: Cannot combine the data types of column m in UNION: STRUCT(a INT64, b STRING) and STRUCT(a INT64, b INT64).
+-STATEMENT UNWIND ['x'] AS s RETURN {a: NULL, b: s} AS m UNION ALL RETURN {a: 2, b: 3} AS m
+---- error
+Binder exception: Cannot combine the data types of column m in UNION: STRUCT(a STRING, b STRING) and STRUCT(a INT64, b INT64).
+
+-CASE UnionTypeCoercionErrors
+
+-LOG UnionIncompatibleTypes
+-STATEMENT RETURN 'a' AS x UNION ALL RETURN 1 AS x
+---- error
+Binder exception: Cannot combine the data types of column x in UNION: STRING and INT64.
+-STATEMENT RETURN {a: 1} AS m UNION ALL RETURN {a: 'x'} AS m
+---- error
+Binder exception: Cannot combine the data types of column m in UNION: STRUCT(a STRING) and STRUCT(a INT64).
+-STATEMENT RETURN 1 AS x UNION ALL RETURN 2.5 AS x UNION ALL RETURN 'a' AS x
+---- error
+Binder exception: Cannot combine the data types of column x in UNION: STRING and DOUBLE.
+-STATEMENT RETURN [1] AS x UNION ALL RETURN 1 AS x
+---- error
+Binder exception: Cannot combine the data types of column x in UNION: INT64[] and INT64.
+-STATEMENT CREATE NODE TABLE Q(id INT64, PRIMARY KEY(id))
+---- ok
+-STATEMENT CREATE NODE TABLE R(id INT64, x STRING, PRIMARY KEY(id))
+---- ok
+-STATEMENT MATCH (q:Q) RETURN q AS n UNION ALL MATCH (r:R) RETURN r AS n
+---- error
+Binder exception: Cannot combine the data types of column n in UNION: NODE and NODE.

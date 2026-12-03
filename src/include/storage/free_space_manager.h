@@ -31,7 +31,24 @@ public:
 
     // These pages are not reusable until the end of the next checkpoint
     void addUncheckpointedFreePages(PageRange entry);
-    void rollbackCheckpoint();
+    // Removes one entry equal to `entry` from the pages freed since the last checkpoint, for an
+    // owner that names the range again after a failed checkpoint. Returns whether there was one.
+    bool revokeUncheckpointedFreePages(PageRange entry);
+
+    // Pages that the next checkpoint writes out as free although this process must not reuse
+    // them yet: the storage of a dropped table that an open reader still scans. The durable
+    // image no longer refers to that table, so its free list has to own these pages, or a
+    // crash before the in-memory reclaim leaks them for good. Replaces the previous set;
+    // returns whether the set changed.
+    bool setDeferredFreePages(free_list_t entries);
+
+    // Pages that a successful checkpoint stopped referring to while a reader still reads them:
+    // the old CSR groups a pinned checkpoint rewrote and keeps for that reader (see
+    // PageReclaimDeferral). Every image written until the release lists them as free, or a crash
+    // in between leaks them for good; this process reuses them only after the release, which
+    // frees them like any other page.
+    void addHeldFreePages(PageRange entry);
+    void releaseHeldFreePages(PageRange entry);
 
     common::page_idx_t getMaxNumPagesForSerialization() const;
     void serialize(common::Serializer& serializer) const;
@@ -64,6 +81,8 @@ private:
 
     std::vector<sorted_free_list_t> freeLists;
     free_list_t uncheckpointedFreePageRanges;
+    free_list_t deferredFreePageRanges;
+    free_list_t heldFreePageRanges;
     common::row_idx_t numEntries;
     bool needClearEvictedEntries;
 };

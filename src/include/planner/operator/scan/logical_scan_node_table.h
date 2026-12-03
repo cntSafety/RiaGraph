@@ -6,6 +6,9 @@
 #include "storage/predicate/column_predicate.h"
 
 namespace riag {
+namespace function {
+class NamespaceScopeSource;
+} // namespace function
 namespace planner {
 
 enum class LogicalScanNodeTableType : uint8_t {
@@ -86,6 +89,8 @@ class LogicalScanNodeTable final : public LogicalOperator {
 
 public:
     common::NamespaceSet namespaceScope;
+    // Scopes resolved at execution (namespace(n) = $p), intersected with namespaceScope then.
+    std::vector<std::shared_ptr<const function::NamespaceScopeSource>> namespaceScopeSources;
     LogicalScanNodeTable(std::shared_ptr<binder::Expression> nodeID,
         std::vector<common::table_id_t> nodeTableIDs, binder::expression_vector properties,
         common::cardinality_t cardinality = 0)
