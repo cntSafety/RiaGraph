@@ -176,7 +176,7 @@ jobs:
             {"platform": "macos-arm64", "family": "macos", "os": "macos-15", "arch": "arm64",
              "node_platform": "darwin-arm64", "cibw_archs": "arm64"},
             {"platform": "windows-x64", "family": "windows", "os": "windows-2022", "arch": "x86_64",
-             "msvc_arch": "x64", "openssl_exe": "Win64OpenSSL_Light-3_5_9.exe", "node_platform": "win32-x64", "cibw_archs": "AMD64"}
+             "msvc_arch": "x64", "openssl_series": "3.5", "node_platform": "win32-x64", "cibw_archs": "AMD64"}
           ]'
           selected=()
           [ "$LINUX_X64" = true ] && selected+=(linux-x64)

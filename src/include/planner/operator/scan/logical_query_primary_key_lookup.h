@@ -49,8 +49,8 @@ public:
     }
 
     std::unique_ptr<LogicalOperator> copy() override {
-        auto result = make_unique<LogicalQueryPrimaryKeyLookup>(tableID, nodeID, properties, key,
-            outputGroupPos, children[0]->copy());
+        auto result = std::make_unique<LogicalQueryPrimaryKeyLookup>(tableID, nodeID, properties,
+            key, outputGroupPos, children[0]->copy());
         result->localKey = localKey;
         result->namespaceScope = namespaceScope;
         result->namespaceScopeSources = namespaceScopeSources;

@@ -207,11 +207,11 @@ static std::unique_ptr<FunctionBindData> nonStringOperandBindFunc(
 template<typename OP>
 static function_set getStringPredicateFunctionSet(const char* name) {
     function_set functionSet;
-    functionSet.emplace_back(make_unique<ScalarFunction>(name,
+    functionSet.emplace_back(std::make_unique<ScalarFunction>(name,
         std::vector<LogicalTypeID>{LogicalTypeID::STRING, LogicalTypeID::STRING},
         LogicalTypeID::BOOL, ScalarFunction::BinaryExecFunction<string_t, string_t, uint8_t, OP>,
         ScalarFunction::BinarySelectFunction<string_t, string_t, OP>));
-    auto nonString = make_unique<ScalarFunction>(name,
+    auto nonString = std::make_unique<ScalarFunction>(name,
         std::vector<LogicalTypeID>{LogicalTypeID::ANY, LogicalTypeID::ANY}, LogicalTypeID::BOOL,
         nonStringOperandExecFunc);
     nonString->bindFunc = nonStringOperandBindFunc;

@@ -127,8 +127,8 @@ ArtPrimaryKeyIndex::Node* ArtPrimaryKeyIndex::Node::getChild(uint8_t byte) const
     case Kind::NODE4:
     case Kind::NODE16: {
         for (auto i = 0u; i < count; ++i) {
-            if (small.keys[i] == byte) {
-                return small.children[i];
+            if (smallChildren.keys[i] == byte) {
+                return smallChildren.children[i];
             }
         }
         return nullptr;
@@ -166,8 +166,8 @@ void ArtPrimaryKeyIndex::Node::insertChild(ArtPrimaryKeyIndex& index, uint8_t by
             auto children = std::make_unique<Node48Children>();
             children->childIndex.fill(EMPTY_MARKER);
             for (auto i = 0u; i < count; ++i) {
-                children->childIndex[small.keys[i]] = i;
-                children->children[i] = small.children[i];
+                children->childIndex[smallChildren.keys[i]] = i;
+                children->children[i] = smallChildren.children[i];
             }
             node48 = std::move(children);
             index.recordKindChange(*this, Kind::NODE48);
@@ -197,8 +197,8 @@ void ArtPrimaryKeyIndex::Node::insertChild(ArtPrimaryKeyIndex& index, uint8_t by
     switch (kind) {
     case Kind::NODE4:
     case Kind::NODE16: {
-        small.keys[count] = byte;
-        small.children[count++] = child;
+        smallChildren.keys[count] = byte;
+        smallChildren.children[count++] = child;
         return;
     }
     case Kind::NODE48: {
@@ -220,14 +220,14 @@ void ArtPrimaryKeyIndex::Node::removeChild(uint8_t byte) {
     case Kind::NODE4:
     case Kind::NODE16: {
         for (auto i = 0u; i < count; ++i) {
-            if (small.keys[i] != byte) {
+            if (smallChildren.keys[i] != byte) {
                 continue;
             }
             for (auto j = i + 1; j < count; ++j) {
-                small.keys[j - 1] = small.keys[j];
-                small.children[j - 1] = small.children[j];
+                smallChildren.keys[j - 1] = smallChildren.keys[j];
+                smallChildren.children[j - 1] = smallChildren.children[j];
             }
-            small.children[count - 1] = nullptr;
+            smallChildren.children[count - 1] = nullptr;
             --count;
             return;
         }
@@ -424,7 +424,7 @@ void ArtPrimaryKeyIndex::clear() {
     root.prefix.clear();
     root.kind = Node::Kind::NODE4;
     root.count = 0;
-    root.small = Node::SmallChildren();
+    root.smallChildren = Node::SmallChildren();
     root.node48.reset();
     root.node256.reset();
     numAllocatedNodes = 1;
@@ -465,7 +465,7 @@ void ArtPrimaryKeyIndex::resetNodePayload(Node& node) {
     node.prefix.clear();
     node.kind = ArtPrimaryKeyIndex::Node::Kind::NODE4;
     node.count = 0;
-    node.small = ArtPrimaryKeyIndex::Node::SmallChildren();
+    node.smallChildren = ArtPrimaryKeyIndex::Node::SmallChildren();
     node.node48.reset();
     node.node256.reset();
 }
@@ -484,7 +484,7 @@ ArtPrimaryKeyIndex::Node* ArtPrimaryKeyIndex::findOrCreateLeaf(const std::vector
             oldChild->prefix.assign(oldPrefix.begin() + prefixMatch + 1, oldPrefix.end());
             oldChild->kind = node->kind;
             oldChild->count = node->count;
-            oldChild->small = node->small;
+            oldChild->smallChildren = node->smallChildren;
             oldChild->node48 = std::move(node->node48);
             oldChild->node256 = std::move(node->node256);
 
@@ -764,8 +764,8 @@ bool ArtPrimaryKeyIndex::eraseOffsetInternal(Node& node, offset_t offset) {
     case Node::Kind::NODE4:
     case Node::Kind::NODE16: {
         for (auto i = 0u; i < node.count;) {
-            if (eraseOffsetInternal(*node.small.children[i], offset)) {
-                node.removeChild(node.small.keys[i]);
+            if (eraseOffsetInternal(*node.smallChildren.children[i], offset)) {
+                node.removeChild(node.smallChildren.keys[i]);
                 continue;
             }
             ++i;
@@ -833,8 +833,8 @@ bool ArtPrimaryKeyIndex::removeStaleEntriesInternal(Node& node, std::vector<uint
     case Node::Kind::NODE4:
     case Node::Kind::NODE16: {
         for (auto i = 0u; i < node.count;) {
-            const auto byte = node.small.keys[i];
-            if (visitChild(byte, *node.small.children[i])) {
+            const auto byte = node.smallChildren.keys[i];
+            if (visitChild(byte, *node.smallChildren.children[i])) {
                 node.removeChild(byte);
                 continue;
             }
@@ -1140,11 +1140,11 @@ void ArtPrimaryKeyIndex::collectRange(const Node& node, std::vector<uint8_t>& ke
         }
         std::sort(childOrder.begin(), childOrder.begin() + node.count,
             [&node](auto left, auto right) {
-                return node.small.keys[left] < node.small.keys[right];
+                return node.smallChildren.keys[left] < node.smallChildren.keys[right];
             });
         for (auto i = 0u; i < node.count; ++i) {
             const auto pos = childOrder[i];
-            visitChild(node.small.keys[pos], *node.small.children[pos]);
+            visitChild(node.smallChildren.keys[pos], *node.smallChildren.children[pos]);
             if (results.size() >= maxResults) {
                 key.resize(keySizeBeforePrefix);
                 return;

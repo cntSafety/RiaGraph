@@ -77,6 +77,12 @@ jobs:
       CIBW_PLATFORM: ${{ matrix.family }}
       CIBW_ARCHS: ${{ matrix.cibw_archs }}
       CIBW_BUILD: "cp311-* cp312-* cp313-* cp314-* cp315-*"
+      # No musllinux wheels until the engine is built for musl. They linked the
+      # libriag.a built in manylinux_2_28 for glibc, and none of them has ever
+      # imported: musl lacks __res_init and the std::to_chars(_Float128) that
+      # gcc-toolset-13 adds statically, so v0.43.0's failed on import and
+      # v0.44.0's failed the smoke test below. pip on musl builds the sdist.
+      CIBW_SKIP: "*-musllinux*"
       CIBUILDWHEEL_VERSION: "4.3.5"
       RIAG_PYTHON_PRECOMPILED_DIR: ${{ github.workspace }}/precompiled-libriag
       RIAG_PYTHON_CIBW_SOURCE_DIR: ${{ github.workspace }}/scripts/pip-package/cibw-source/sdist
@@ -172,13 +178,33 @@ jobs:
       - name: Install OpenSSL (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          OPENSSL_SERIES: ${{ matrix.openssl_series }}
         run: |
           # Recent Windows images no longer ship C:/Program Files/OpenSSL,
-          # so download the Shining Light Productions installer directly
-          # (Inno Setup, silent).
-          $url = "https://slproweb.com/download/${{ matrix.openssl_exe }}"
+          # so install the Shining Light Productions build (Inno Setup, silent).
+          # slproweb.com keeps only the newest installer of each series and
+          # deletes the one before: the pinned Win64OpenSSL_Light-3_5_9.exe
+          # went between v0.43.0 and v0.44.0 and took the v0.44.0 Windows
+          # build with it. So take the newest 64-bit Light installer of the
+          # series from the publisher's hash index, and check the download
+          # against the SHA-256 the index lists.
+          $index = Invoke-RestMethod -Uri "https://raw.githubusercontent.com/slproweb/opensslhashes/master/win32_openssl_hashes.json"
+          $pick = $index.files.PSObject.Properties.Value |
+            Where-Object { $_.bits -eq 64 -and $_.arch -eq "INTEL" -and $_.light -and $_.installer -eq "exe" -and -not $_.subver -and $_.basever -like "$env:OPENSSL_SERIES.*" } |
+            Sort-Object { [version]$_.basever } -Descending | Select-Object -First 1
+          if (-not $pick -or $pick.url -notlike "https://slproweb.com/download/*") {
+            Write-Error "slproweb.com lists no Win64 Light installer for OpenSSL $env:OPENSSL_SERIES"
+            exit 1
+          }
           $dst = "$env:RUNNER_TEMP\slp_openssl.exe"
-          Invoke-WebRequest -Uri $url -OutFile $dst
+          Invoke-WebRequest -Uri $pick.url -OutFile $dst
+          $sha = (Get-FileHash -Algorithm SHA256 $dst).Hash
+          if ($sha -ne $pick.sha256) {
+            Write-Error "$($pick.url) has SHA-256 $sha, the index lists $($pick.sha256)"
+            exit 1
+          }
+          Write-Output "OpenSSL $($pick.basever): $($pick.url)"
           Start-Process -FilePath $dst -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART" -Wait
           if (-not (Test-Path "C:\Program Files\OpenSSL\include\openssl\ssl.h")) {
             Write-Error "OpenSSL install not found at C:\Program Files\OpenSSL"

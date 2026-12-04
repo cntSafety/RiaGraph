@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.15)
 
-project(RiaG VERSION 0.44.0 LANGUAGES CXX C)
+project(RiaG VERSION 0.44.1 LANGUAGES CXX C)
 
 option(SINGLE_THREADED "Single-threaded mode" FALSE)
 if(SINGLE_THREADED)
